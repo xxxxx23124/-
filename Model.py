@@ -11,9 +11,9 @@ from torch.utils.checkpoint import checkpoint
 @dataclass
 class TransUNetConfig:
     image_size: int | tuple[int, int] = 128
-    time_emb_dim: int = 192
-    time_hidden_dim: int = 384
-    time_layers: int = 4
+    sigma_emb_dim: int = 192
+    sigma_hidden_dim: int = 384
+    sigma_layers: int = 4
     num_experts: int = 4
     attn_head_dim: int = 64
     rope_base: float = 500.0
@@ -50,7 +50,7 @@ def _to_2tuple(value: int | tuple[int, int], name: str) -> tuple[int, int]:
 
 class Factory:
     def __init__(self,
-                 time_emb_dim,
+                 sigma_emb_dim,
                  convolution_kernel_group=4,
                  attn_head_dim=64,
                  rope_height=256,
@@ -58,7 +58,7 @@ class Factory:
                  rope_base=500.0,
                  router_temperature=1.0,
                  collect_router_auxiliary_loss=True,):
-        self.time_emb_dim = time_emb_dim
+        self.sigma_emb_dim = sigma_emb_dim
         self.convolution_kernel_group = convolution_kernel_group
         self.attn_head_dim = attn_head_dim
         self.router_temperature = router_temperature
@@ -71,10 +71,10 @@ class Factory:
         )
 
     def get_condconv(self, in_channels, out_channels, kernel_size, stride=1, padding=0, groups=1, bias=False):
-        return TimeAwareCondConv2d(
+        return SigmaCondConv2d(
             in_channels=in_channels,
             out_channels=out_channels,
-            time_emb_dim=self.time_emb_dim,
+            sigma_emb_dim=self.sigma_emb_dim,
             kernel_size=kernel_size,
             stride=stride,
             padding=padding,
@@ -85,9 +85,9 @@ class Factory:
             collect_router_auxiliary_loss=self.collect_router_auxiliary_loss
         )
 
-    def get_time_mlp(self, hidden_dim=512, num_layers=5, fourier_scale=16.0):
-        return TimeMLP(
-            time_emb_dim=self.time_emb_dim,
+    def get_sigma_embedding(self, hidden_dim=512, num_layers=5, fourier_scale=16.0):
+        return SigmaEmbedding(
+            sigma_emb_dim=self.sigma_emb_dim,
             hidden_dim=hidden_dim,
             num_layers=num_layers,
             fourier_scale=fourier_scale
@@ -96,23 +96,8 @@ class Factory:
     def get_act(self):
         return nn.SiLU()
 
-    def get_cln(self, channels):
-        return AdaCLN(
-            channels=channels,
-            time_emb_dim=self.time_emb_dim
-        )
-
-    def get_grn(self, channels):
-        return AdaGRN(
-            channels=channels,
-            time_emb_dim=self.time_emb_dim
-        )
-
     def get_rms(self, channels):
-        return AdaRMSNorm(
-            channels=channels,
-            time_emb_dim=self.time_emb_dim
-        )
+        return RMSNorm(channels=channels)
 
     def get_selfattn(self, channels, num_heads):
         return SelfAttention(
@@ -129,10 +114,10 @@ class Factory:
         )
 
     def get_swiglu(self, channels, inner_channels):
-        return TimeAwareSwiGLU(
+        return SigmaFiLMSwiGLU(
             channels=channels,
             inner_channels=inner_channels,
-            time_emb_dim=self.time_emb_dim
+            sigma_emb_dim=self.sigma_emb_dim
         )
 
 
@@ -242,9 +227,9 @@ class ResMLPBlock(nn.Module):
         return self.act(x + self.net(x))
 
 
-class TimeMLP(nn.Module):
+class SigmaEmbedding(nn.Module):
     def __init__(self,
-                 time_emb_dim=256,
+                 sigma_emb_dim=256,
                  hidden_dim=512,
                  num_layers=6,
                  fourier_scale=16.0):
@@ -257,12 +242,17 @@ class TimeMLP(nn.Module):
         self.mapping = nn.ModuleList([
             ResMLPBlock(hidden_dim) for _ in range(num_layers)
         ])
-        self.out_proj = nn.Linear(hidden_dim, time_emb_dim)
+        self.out_proj = nn.Linear(hidden_dim, sigma_emb_dim)
 
-    def forward(self, time: torch.Tensor) -> torch.Tensor:
-        if time.dtype == torch.long:
-            time = time.float()
-        x = self.fourier(time)
+    def forward(self, sigma: torch.Tensor) -> torch.Tensor:
+        if sigma.dtype == torch.long:
+            sigma = sigma.float()
+        if sigma.ndim == 0:
+            sigma = sigma[None]
+        sigma = sigma.reshape(sigma.shape[0], -1)
+        if sigma.shape[1] != 1:
+            raise ValueError(f"sigma must be a scalar per batch item, got shape {tuple(sigma.shape)}.")
+        x = self.fourier(sigma[:, 0])
         x = self.input_proj(x)
         for block in self.mapping:
             x = block(x)
@@ -288,9 +278,9 @@ class Modulator(nn.Module):
     def _init_weights(self):
         nn.init.zeros_(self.to_out.weight)
 
-    def forward(self, time_emb: torch.Tensor) -> torch.Tensor:
-        time_emb = self.act(time_emb + self.net(time_emb))
-        return self.to_out(time_emb)
+    def forward(self, sigma_emb: torch.Tensor) -> torch.Tensor:
+        sigma_emb = self.act(sigma_emb + self.net(sigma_emb))
+        return self.to_out(sigma_emb)
 
 
 class TinyContentEncoder(nn.Module):
@@ -317,7 +307,7 @@ class TinyContentEncoder(nn.Module):
 class ContentAwareModulator(nn.Module):
     def __init__(self,
                  in_channels,
-                 time_emb_dim,
+                 sigma_emb_dim,
                  out_channels,
                  hidden_dim=None,
                  eps=1e-6):
@@ -326,7 +316,7 @@ class ContentAwareModulator(nn.Module):
         self.eps = eps
         self.content_encoder = TinyContentEncoder(in_channels)
         content_dim = in_channels * 2 + self.content_encoder.out_channels
-        self.to_q = nn.Linear(time_emb_dim, self.hidden_dim, bias=False)
+        self.to_q = nn.Linear(sigma_emb_dim, self.hidden_dim, bias=False)
         self.to_k = nn.Linear(content_dim, self.hidden_dim, bias=False)
         self.to_v = nn.Linear(content_dim, self.hidden_dim, bias=False)
         self.mixer = nn.Sequential(
@@ -348,9 +338,9 @@ class ContentAwareModulator(nn.Module):
         # 均值/方差提供稳定全局统计，小卷积补充局部纹理信息。
         return torch.cat([mu, std, tiny_feat], dim=1)
 
-    def forward(self, x: torch.Tensor, time_emb: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, sigma_emb: torch.Tensor) -> torch.Tensor:
         stats = self._compute_stats(x)
-        q = self.to_q(time_emb)
+        q = self.to_q(sigma_emb)
         k = self.to_k(stats)
         v = self.to_v(stats)
 
@@ -363,27 +353,27 @@ class ContentAwareModulator(nn.Module):
 class CondConvRouter(nn.Module):
     def __init__(self,
                  channels,
-                 time_emb_dim,
+                 sigma_emb_dim,
                  num_experts=4,
                  hidden_dim=64):
         super().__init__()
         self.hidden_dim = hidden_dim
         self.modulator = ContentAwareModulator(
             in_channels=channels,
-            time_emb_dim=time_emb_dim,
+            sigma_emb_dim=sigma_emb_dim,
             out_channels=num_experts,
             hidden_dim=hidden_dim
         )
 
-    def forward(self, x: torch.Tensor, time_emb: torch.Tensor) -> torch.Tensor:
-        return self.modulator(x, time_emb)
+    def forward(self, x: torch.Tensor, sigma_emb: torch.Tensor) -> torch.Tensor:
+        return self.modulator(x, sigma_emb)
 
 
-class TimeAwareCondConv2d(nn.Module):
+class SigmaCondConv2d(nn.Module):
     def __init__(self,
                  in_channels: int,
                  out_channels: int,
-                 time_emb_dim: int,
+                 sigma_emb_dim: int,
                  kernel_size: int,
                  stride: int = 1,
                  padding: int = 0,
@@ -400,7 +390,7 @@ class TimeAwareCondConv2d(nn.Module):
 
         self.in_channels = in_channels
         self.out_channels = out_channels
-        self.time_emb_dim = time_emb_dim
+        self.sigma_emb_dim = sigma_emb_dim
         self.kernel_size = kernel_size
         self.stride = stride
         self.padding = padding
@@ -422,7 +412,7 @@ class TimeAwareCondConv2d(nn.Module):
         else:
             self.register_parameter('bias', None)
 
-        self.router = CondConvRouter(in_channels, time_emb_dim, num_experts)
+        self.router = CondConvRouter(in_channels, sigma_emb_dim, num_experts)
         ortho_mask = torch.ones(num_experts, num_experts) - torch.eye(num_experts)
         self.register_buffer("ortho_offdiag_mask", ortho_mask)
         self._last_routing_weights: torch.Tensor | None = None
@@ -476,8 +466,8 @@ class TimeAwareCondConv2d(nn.Module):
 
         return loss
 
-    def forward(self, x: torch.Tensor, time_emb: torch.Tensor) -> torch.Tensor:
-        routing_logits = self.router(x, time_emb)
+    def forward(self, x: torch.Tensor, sigma_emb: torch.Tensor) -> torch.Tensor:
+        routing_logits = self.router(x, sigma_emb)
         routing_weights = F.softmax(routing_logits / self.router_temperature, dim=1)
         if self.training and self.collect_router_auxiliary_loss:
             self._last_routing_weights = routing_weights
@@ -502,67 +492,16 @@ class TimeAwareCondConv2d(nn.Module):
         return out
 
 
-class AdaCLN(nn.Module):
-    def __init__(self, channels, time_emb_dim, eps=1e-6):
-        super().__init__()
-        self.num_channels = channels
-        self.eps = eps
-        self.emb_layers = Modulator(time_emb_dim, 2 * channels)
-
-    def forward(self, x: torch.Tensor, time_emb: torch.Tensor) -> torch.Tensor:
-        u = x.mean(1, keepdim=True)
-        s = (x - u).pow(2).mean(1, keepdim=True)
-        x_norm = (x - u) / torch.sqrt(s + self.eps)
-
-        emb = self.emb_layers(time_emb)
-        gamma, beta = emb.chunk(2, dim=1)
-
-        gamma = gamma.unsqueeze(-1).unsqueeze(-1)
-        beta = beta.unsqueeze(-1).unsqueeze(-1)
-
-        return x_norm * (1 + gamma) + beta
-
-
-class AdaGRN(nn.Module):
-    def __init__(self, channels, time_emb_dim, eps=1e-6):
-        super().__init__()
-        self.eps = eps
-
-        self.modulator = ContentAwareModulator(
-            in_channels=channels,
-            time_emb_dim=time_emb_dim,
-            out_channels=2 * channels,
-            hidden_dim=max(64, channels // 4)
-        )
-
-    def forward(self, x: torch.Tensor, time_emb: torch.Tensor) -> torch.Tensor:
-        gx = torch.norm(x, p=2, dim=(2, 3), keepdim=True)
-        nx = gx / (gx.mean(dim=1, keepdim=True) + self.eps)
-
-        params = self.modulator(x, time_emb)
-        gamma, beta = params.chunk(2, dim=1)
-
-        gamma = gamma.unsqueeze(-1).unsqueeze(-1)
-        beta = beta.unsqueeze(-1).unsqueeze(-1)
-
-        return x * (1 + gamma * nx) + beta
-
-
-class AdaRMSNorm(nn.Module):
-    def __init__(self, channels, time_emb_dim, eps=1e-6):
+class RMSNorm(nn.Module):
+    def __init__(self, channels, eps=1e-6):
         super().__init__()
         self.eps = eps
         self.dim = channels
-        self.time_proj = Modulator(time_emb_dim, channels)
         self.scale = nn.Parameter(torch.ones(channels))
 
-    def forward(self, x: torch.Tensor, time_emb: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         norm_x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
-        norm_x = norm_x * self.scale
-        time_scale = self.time_proj(time_emb).unsqueeze(1)
-        out = norm_x * (1 + time_scale)
-
-        return out
+        return norm_x * self.scale
 
 
 class SelfAttention(nn.Module):
@@ -664,24 +603,25 @@ class CrossAttention(nn.Module):
         return self.to_out(out)
 
 
-class TimeAwareSwiGLU(nn.Module):
+class SigmaFiLMSwiGLU(nn.Module):
     def __init__(self,
                  channels: int,
                  inner_channels: int,
-                 time_emb_dim: int):
+                 sigma_emb_dim: int):
         super().__init__()
         self.w_gate = nn.Linear(channels, inner_channels, bias=False)
         self.w_val = nn.Linear(channels, inner_channels, bias=False)
-        self.w_time = Modulator(time_emb_dim, inner_channels)
+        self.sigma_mod = Modulator(sigma_emb_dim, 4 * inner_channels)
         self.w_out = nn.Linear(inner_channels, channels, bias=False)
 
         self.act = nn.SiLU()
 
-    def forward(self, x: torch.Tensor, time_emb: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, sigma_emb: torch.Tensor) -> torch.Tensor:
         c_gate = self.w_gate(x)
         val = self.w_val(x)
-        t_gate = self.w_time(time_emb).unsqueeze(1)
-        gate = self.act(c_gate * (1 + t_gate))
+        gate_scale, gate_shift, val_scale, val_shift = self.sigma_mod(sigma_emb).unsqueeze(1).chunk(4, dim=-1)
+        gate = self.act(c_gate * (1 + gate_scale) + gate_shift)
+        val = val * (1 + val_scale) + val_shift
         out = self.w_out(gate * val)
         return out
 
@@ -709,8 +649,6 @@ class DualPathBlock(nn.Module):
                                           groups=groups,
                                           bias=False)
 
-        self.cln = factory.get_cln(res_channels)
-
         mid_channels = res_channels * expansion_ratio
         self.conv3_up = factory.get_condconv(in_channels=res_channels,
                                              out_channels=mid_channels,
@@ -719,7 +657,6 @@ class DualPathBlock(nn.Module):
 
         self.act = factory.get_act()
 
-        self.grn = factory.get_grn(mid_channels)
         self.conv3_res = factory.get_condconv(in_channels=mid_channels,
                                               out_channels=res_channels,
                                               kernel_size=1,
@@ -733,19 +670,17 @@ class DualPathBlock(nn.Module):
 
         self.gamma_dense = nn.Parameter(1e-2 * torch.ones(dense_inc), requires_grad=True)
 
-    def forward(self, x, time_emb) -> torch.Tensor:
-        def main_path(x_in: torch.Tensor, time_emb: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-            out = self.conv1(x_in, time_emb)
-            out = self.conv2(out, time_emb)
-            out = self.cln(out, time_emb)
-            out = self.conv3_up(out, time_emb)
+    def forward(self, x, sigma_emb) -> torch.Tensor:
+        def main_path(x_in: torch.Tensor, sigma_emb: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            out = self.conv1(x_in, sigma_emb)
+            out = self.conv2(out, sigma_emb)
+            out = self.conv3_up(out, sigma_emb)
             out = self.act(out)
-            out = self.grn(out, time_emb)
-            out_res = self.conv3_res(out, time_emb)
-            out_dense = self.conv3_dense(out, time_emb)
+            out_res = self.conv3_res(out, sigma_emb)
+            out_dense = self.conv3_dense(out, sigma_emb)
             return out_res, out_dense
 
-        new_res, new_dense = main_path(x, time_emb)
+        new_res, new_dense = main_path(x, sigma_emb)
 
         prev_res = x[:, :self.res_channels, :, :]
         prev_dense = x[:, self.res_channels:, :, :]
@@ -790,17 +725,17 @@ class DualPathStage(nn.Module):
 
         self.out_channels = current_channels
 
-    def forward(self, x: torch.Tensor, time_emb: torch.Tensor) -> torch.Tensor:
-        def main_path(x_in: torch.Tensor, time_emb_in: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, sigma_emb: torch.Tensor) -> torch.Tensor:
+        def main_path(x_in: torch.Tensor, sigma_emb_in: torch.Tensor) -> torch.Tensor:
 
             for block in self.blocks:
-                x_in = block(x_in, time_emb_in)
+                x_in = block(x_in, sigma_emb_in)
             return x_in
 
         if self.training:
-            return checkpoint(main_path, x, time_emb, use_reentrant=False)
+            return checkpoint(main_path, x, sigma_emb, use_reentrant=False)
         else:
-            return main_path(x, time_emb)
+            return main_path(x, sigma_emb)
 
 
 class DownsampleLayer(nn.Module):
@@ -814,7 +749,6 @@ class DownsampleLayer(nn.Module):
         self.out_channels = out_channels
         self.dense_inc = dense_inc
 
-        self.cln = factory.get_cln(in_channels)
         self.conv = factory.get_condconv(
             in_channels=in_channels,
             out_channels=out_channels + dense_inc,
@@ -825,9 +759,8 @@ class DownsampleLayer(nn.Module):
             bias=False
         )
 
-    def forward(self, x: torch.Tensor, time_emb: torch.Tensor) -> torch.Tensor:
-        x = self.cln(x, time_emb)
-        return self.conv(x, time_emb)
+    def forward(self, x: torch.Tensor, sigma_emb: torch.Tensor) -> torch.Tensor:
+        return self.conv(x, sigma_emb)
 
 
 class PixelShuffleUpsampleLayer(nn.Module):
@@ -842,7 +775,6 @@ class PixelShuffleUpsampleLayer(nn.Module):
 
         inner_out = target_out * expansion
 
-        self.cln = factory.get_cln(in_channels)
         self.conv = factory.get_condconv(
             in_channels=in_channels,
             out_channels=inner_out,
@@ -857,7 +789,7 @@ class PixelShuffleUpsampleLayer(nn.Module):
         self._init_weights()
 
     def _init_weights(self):
-        if isinstance(self.conv, TimeAwareCondConv2d):
+        if isinstance(self.conv, SigmaCondConv2d):
             for i in range(self.conv.num_experts):
                 self._icnr_init(self.conv.weight[i], scale=2)
 
@@ -873,9 +805,8 @@ class PixelShuffleUpsampleLayer(nn.Module):
         with torch.no_grad():
             tensor.copy_(kernel)
 
-    def forward(self, x, time_emb) -> torch.Tensor:
-        x = self.cln(x, time_emb)
-        x = self.conv(x, time_emb)
+    def forward(self, x, sigma_emb) -> torch.Tensor:
+        x = self.conv(x, sigma_emb)
         x = self.pixel_shuffle(x)
         return x
 
@@ -886,8 +817,6 @@ class FeatureFusionBlock(nn.Module):
                  out_channels,
                  factory: Factory, ):
         super().__init__()
-        self.cln = factory.get_cln(in_channels)
-        self.act = factory.get_act()
         self.conv = factory.get_condconv(
             in_channels=in_channels,
             out_channels=out_channels,
@@ -895,11 +824,11 @@ class FeatureFusionBlock(nn.Module):
             groups=1,
             bias=False,
         )
+        self.act = factory.get_act()
 
-    def forward(self, x: torch.Tensor, time_emb: torch.Tensor) -> torch.Tensor:
-        x = self.cln(x, time_emb)
-        x = self.act(x)
-        return self.conv(x, time_emb)
+    def forward(self, x: torch.Tensor, sigma_emb: torch.Tensor) -> torch.Tensor:
+        x = self.conv(x, sigma_emb)
+        return self.act(x)
 
 
 class SpatialSelfAttention(nn.Module):
@@ -918,19 +847,19 @@ class SpatialSelfAttention(nn.Module):
         )
         self.layer_scale = nn.Parameter(1e-2 * torch.ones(channels), requires_grad=True)
 
-    def forward(self, x: torch.Tensor, time_emb: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, sigma_emb: torch.Tensor) -> torch.Tensor:
         B, C, H, W = x.shape
 
         residual = x
         x_flat = x.flatten(2).transpose(1, 2).contiguous()  # (B, N, C)
-        x_norm = self.rms(x_flat, time_emb)
+        x_norm = self.rms(x_flat)
         out = self.attn(x_norm, height=H, width=W)
         out = out.transpose(1, 2).reshape(B, C, H, W)
         return residual + out * self.layer_scale.view(1, C, 1, 1)
 
 
-class TimeAwareIdentity(nn.Module):
-    def forward(self, x: torch.Tensor, time_emb: torch.Tensor) -> torch.Tensor:
+class SigmaIdentity(nn.Module):
+    def forward(self, x: torch.Tensor, sigma_emb: torch.Tensor) -> torch.Tensor:
         return x
 
 
@@ -958,12 +887,12 @@ class AttentiveDualPathStage(nn.Module):
         self.attn = (
             SpatialSelfAttention(self.out_channels, attn_heads, factory)
             if attn_heads is not None
-            else TimeAwareIdentity()
+            else SigmaIdentity()
         )
 
-    def forward(self, x: torch.Tensor, time_emb: torch.Tensor) -> torch.Tensor:
-        x = self.stage(x, time_emb)
-        return self.attn(x, time_emb)
+    def forward(self, x: torch.Tensor, sigma_emb: torch.Tensor) -> torch.Tensor:
+        x = self.stage(x, sigma_emb)
+        return self.attn(x, sigma_emb)
 
 
 class TransformerBlock(nn.Module):
@@ -988,12 +917,12 @@ class TransformerBlock(nn.Module):
 
     def forward(self,
                 x: torch.Tensor,
-                time_emb: torch.Tensor,
+                sigma_emb: torch.Tensor,
                 height: int | None = None,
                 width: int | None = None) -> torch.Tensor:
 
-        x = x + self.attn(self.rms1(x, time_emb), height=height, width=width) * self.attn_scale.view(1, 1, -1)
-        x = x + self.ffn(self.rms2(x, time_emb), time_emb) * self.ffn_scale.view(1, 1, -1)
+        x = x + self.attn(self.rms1(x), height=height, width=width) * self.attn_scale.view(1, 1, -1)
+        x = x + self.ffn(self.rms2(x), sigma_emb) * self.ffn_scale.view(1, 1, -1)
         return x
 
 
@@ -1007,10 +936,9 @@ class CrossFusionBlock(nn.Module):
         self.q_norm = factory.get_rms(channels=channels)
         self.kv_norm = factory.get_rms(channels=channels)
         self.cross_attn = factory.get_crossattn(channels=channels, num_heads=num_heads)
-        self.cross_grn = factory.get_grn(channels=channels)
         self.gate = ContentAwareModulator(
             in_channels=channels,
-            time_emb_dim=factory.time_emb_dim,
+            sigma_emb_dim=factory.sigma_emb_dim,
             out_channels=channels,
             hidden_dim=max(64, channels // 4)
         )
@@ -1021,22 +949,21 @@ class CrossFusionBlock(nn.Module):
     def forward(self,
                 cnn_tokens: torch.Tensor,
                 state_tokens: torch.Tensor,
-                time_emb: torch.Tensor,
+                sigma_emb: torch.Tensor,
                 height: int,
                 width: int) -> torch.Tensor:
         B, N, C = state_tokens.shape
         query_tokens = cnn_tokens + self.query_mix.view(1, 1, C) * (state_tokens - cnn_tokens)
         query_map = query_tokens.transpose(1, 2).reshape(B, C, height, width)
         cross_tokens = self.cross_attn(
-            self.q_norm(query_tokens, time_emb),
-            self.kv_norm(state_tokens, time_emb),
+            self.q_norm(query_tokens),
+            self.kv_norm(state_tokens),
             height=height,
             width=width
         )
 
         cross_map = cross_tokens.transpose(1, 2).reshape(B, C, height, width)
-        cross_map = self.cross_grn(cross_map, time_emb)
-        gate = torch.sigmoid(self.gate(query_map, time_emb) + self.gate_init_bias)
+        gate = torch.sigmoid(self.gate(query_map, sigma_emb) + self.gate_init_bias)
 
         state_map = state_tokens.transpose(1, 2).reshape(B, C, height, width)
         state_map = state_map + gate.view(B, C, 1, 1) * self.layer_scale.view(1, C, 1, 1) * cross_map
@@ -1095,33 +1022,33 @@ class BottleneckTransformerStage(nn.Module):
 
         self.trans_scale = nn.Parameter(1e-2 * torch.ones(inner_channels), requires_grad=True)
 
-    def forward(self, x: torch.Tensor, time_emb: torch.Tensor) -> torch.Tensor:
-        def main_path(x_in: torch.Tensor, time_emb_in: torch.Tensor) -> torch.Tensor:
-            x_feat = self.proj_in(x_in, time_emb_in)
+    def forward(self, x: torch.Tensor, sigma_emb: torch.Tensor) -> torch.Tensor:
+        def main_path(x_in: torch.Tensor, sigma_emb_in: torch.Tensor) -> torch.Tensor:
+            x_feat = self.proj_in(x_in, sigma_emb_in)
             B, C, H, W = x_feat.shape
             cnn_tokens = x_feat.flatten(2).transpose(1, 2).contiguous()
             state_tokens = cnn_tokens
 
             for layer, cross_layer in zip(self.layers, self.cross_layers):
-                state_tokens = layer(state_tokens, time_emb_in, height=H, width=W)
+                state_tokens = layer(state_tokens, sigma_emb_in, height=H, width=W)
                 state_tokens = cross_layer(
                     cnn_tokens=cnn_tokens,
                     state_tokens=state_tokens,
-                    time_emb=time_emb_in,
+                    sigma_emb=sigma_emb_in,
                     height=H,
                     width=W
                 )
 
             out = state_tokens.transpose(1, 2).reshape(B, C, H, W)
             out = x_feat + self.trans_scale.view(1, C, 1, 1) * (out - x_feat)
-            out = self.proj_out(out, time_emb_in)
+            out = self.proj_out(out, sigma_emb_in)
 
             return out
 
         if self.training:
-            return checkpoint(main_path, x, time_emb, use_reentrant=False)
+            return checkpoint(main_path, x, sigma_emb, use_reentrant=False)
         else:
-            return main_path(x, time_emb)
+            return main_path(x, sigma_emb)
 
 
 class Stem(nn.Module):
@@ -1142,22 +1069,18 @@ class Stem(nn.Module):
             groups=1,
             bias=False
         )
-        self.cln = factory.get_cln(channels=out_channels)
 
-    def forward(self, x: torch.Tensor, time_emb: torch.Tensor) -> torch.Tensor:
-        out = self.conv(x, time_emb)
-        out = self.cln(out, time_emb)
-        return out
+    def forward(self, x: torch.Tensor, sigma_emb: torch.Tensor) -> torch.Tensor:
+        return self.conv(x, sigma_emb)
 
 
-class TimeAwareToRGB(nn.Module):
+class SigmaToRGB(nn.Module):
     def __init__(self,
                  in_channels: int,
                  out_channels: int,
                  factory: Factory, ):
         super().__init__()
         assert out_channels == 3, "out_channels should be 3."
-        self.cln = factory.get_cln(channels=in_channels)
         self.conv = factory.get_condconv(
             in_channels=in_channels,
             out_channels=out_channels,
@@ -1168,28 +1091,27 @@ class TimeAwareToRGB(nn.Module):
             bias=False
         )
 
-    def forward(self, x: torch.Tensor, time_emb: torch.Tensor):
-        x = self.cln(x, time_emb)
-        return self.conv(x, time_emb)
+    def forward(self, x: torch.Tensor, sigma_emb: torch.Tensor):
+        return self.conv(x, sigma_emb)
 
 
 class DiffusionTransUNet(nn.Module):
     def __init__(self,
                  in_channels=3,
                  out_channels=3,
-                 time_emb_dim=128,
+                 sigma_emb_dim=128,
                  config: TransUNetConfig | None = None):
         super().__init__()
-        self.config = config or TransUNetConfig(time_emb_dim=time_emb_dim)
+        self.config = config or TransUNetConfig(sigma_emb_dim=sigma_emb_dim)
         self._validate_config()
-        self.time_emb_dim = self.config.time_emb_dim
+        self.sigma_emb_dim = self.config.sigma_emb_dim
 
         c = self.config
         rope_size = c.rope_max_size if c.rope_max_size is not None else c.image_size
         rope_height, rope_width = _to_2tuple(rope_size, "rope_max_size" if c.rope_max_size is not None else "image_size")
 
         factory = Factory(
-            time_emb_dim=c.time_emb_dim,
+            sigma_emb_dim=c.sigma_emb_dim,
             convolution_kernel_group=c.num_experts,
             attn_head_dim=c.attn_head_dim,
             rope_height=rope_height,
@@ -1198,9 +1120,9 @@ class DiffusionTransUNet(nn.Module):
             router_temperature=c.router_temperature,
             collect_router_auxiliary_loss=c.collect_router_auxiliary_loss
         )
-        self.time_mlp = factory.get_time_mlp(
-            hidden_dim=c.time_hidden_dim,
-            num_layers=c.time_layers
+        self.sigma_embedding = factory.get_sigma_embedding(
+            hidden_dim=c.sigma_hidden_dim,
+            num_layers=c.sigma_layers
         )
 
         self.stem = Stem(in_channels=in_channels, out_channels=c.stem_channels, factory=factory)
@@ -1271,11 +1193,11 @@ class DiffusionTransUNet(nn.Module):
             self.decoder_stages.append(stage)
             current_channels = stage.out_channels
 
-        self.final = TimeAwareToRGB(in_channels=current_channels, out_channels=out_channels, factory=factory)
+        self.final = SigmaToRGB(in_channels=current_channels, out_channels=out_channels, factory=factory)
 
         # 在初始化时缓存所有 CondConv 层，避免每次计算 loss 时遍历整个网络
         self.cond_conv_layers = [
-            m for m in self.modules() if isinstance(m, TimeAwareCondConv2d)
+            m for m in self.modules() if isinstance(m, SigmaCondConv2d)
         ]
 
     def _validate_config(self):
@@ -1371,17 +1293,17 @@ class DiffusionTransUNet(nn.Module):
                 f"Set num_heads to {expected_heads} for attn_head_dim={head_dim}."
             )
 
-    def forward(self, x, time):
-        t_emb = self.time_mlp(time)
-        x = self.stem(x, t_emb)
+    def forward(self, x, sigma):
+        sigma_emb = self.sigma_embedding(sigma)
+        x = self.stem(x, sigma_emb)
 
         skips = []
         for stage, downsample in zip(self.encoder_stages, self.downsamples):
-            x = stage(x, t_emb)
+            x = stage(x, sigma_emb)
             skips.append(x)
-            x = downsample(x, t_emb)
+            x = downsample(x, sigma_emb)
 
-        x = self.bot_stage(x, t_emb)
+        x = self.bot_stage(x, sigma_emb)
 
         for upsample, fusion, stage, skip in zip(
                 self.upsamples,
@@ -1389,12 +1311,12 @@ class DiffusionTransUNet(nn.Module):
                 self.decoder_stages,
                 reversed(skips)
         ):
-            x = upsample(x, t_emb)
+            x = upsample(x, sigma_emb)
             x = torch.cat([x, skip], dim=1)
-            x = fusion(x, t_emb)
-            x = stage(x, t_emb)
+            x = fusion(x, sigma_emb)
+            x = stage(x, sigma_emb)
 
-        return self.final(x, t_emb)
+        return self.final(x, sigma_emb)
 
     def set_router_auxiliary_loss_enabled(self, enabled: bool):
         enabled = bool(enabled)
