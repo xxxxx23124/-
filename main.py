@@ -6,6 +6,12 @@ from dataclasses import fields
 from train import TrainConfig, train
 
 
+def string_tuple(value: str) -> tuple[str, ...]:
+    if value.lower() in {"none", "null", "off", ""}:
+        return ()
+    return tuple(part.strip() for part in value.split(",") if part.strip())
+
+
 def optional_float(value: str) -> float | None:
     if value.lower() in {"none", "null", "off"}:
         return None
@@ -88,6 +94,15 @@ def build_parser() -> argparse.ArgumentParser:
     model.add_argument("--sigma-emb-dim", type=int, default=defaults.sigma_emb_dim)
     model.add_argument("--num-experts", type=int, default=defaults.num_experts)
     model.add_argument("--router-temperature", type=float, default=defaults.router_temperature)
+    model.add_argument(
+        "--sigma-cond-conv-roles",
+        type=string_tuple,
+        default=defaults.sigma_cond_conv_roles,
+        help=(
+            "Comma-separated convolution roles that use SigmaCondConv2d. "
+            "Use 'none' to disable them or 'all' to condition every role."
+        ),
+    )
     model.add_argument("--ortho-weight", type=float, default=defaults.ortho_weight)
     model.add_argument("--router-balance-weight", type=float, default=defaults.router_balance_weight)
     model.add_argument("--router-entropy-weight", type=float, default=defaults.router_entropy_weight)

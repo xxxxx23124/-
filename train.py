@@ -31,6 +31,7 @@ _MODEL_CONFIG_FIELDS = (
     "sigma_emb_dim",
     "num_experts",
     "router_temperature",
+    "sigma_cond_conv_roles",
     "ortho_weight",
     "router_balance_weight",
     "router_entropy_weight",
@@ -97,6 +98,7 @@ class TrainConfig:
     sigma_emb_dim: int = _MODEL_DEFAULTS.sigma_emb_dim
     num_experts: int = _MODEL_DEFAULTS.num_experts
     router_temperature: float = _MODEL_DEFAULTS.router_temperature
+    sigma_cond_conv_roles: tuple[str, ...] = _MODEL_DEFAULTS.sigma_cond_conv_roles
     ortho_weight: float = _MODEL_DEFAULTS.ortho_weight
     router_balance_weight: float = _MODEL_DEFAULTS.router_balance_weight
     router_entropy_weight: float = _MODEL_DEFAULTS.router_entropy_weight

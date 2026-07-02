@@ -39,6 +39,7 @@ class TransUNetConfig:
     router_balance_weight: float = 1e-6
     router_entropy_weight: float = 0.0
     collect_router_auxiliary_loss: bool = False
+    sigma_cond_conv_roles: tuple[str, ...] = ("dual_path_spatial", "bottleneck_proj", "final")
     gradient_checkpointing: bool = False
 
 
@@ -50,6 +51,67 @@ def _to_2tuple(value: int | tuple[int, int], name: str) -> tuple[int, int]:
     raise ValueError(f"{name} must be an int or a tuple of two ints, got {value!r}.")
 
 
+_SIGMA_COND_CONV_ROLE_ALL = "all"
+_VALID_SIGMA_COND_CONV_ROLES = frozenset({
+    _SIGMA_COND_CONV_ROLE_ALL,
+    "stem",
+    "dual_path_input",
+    "dual_path_spatial",
+    "dual_path_expand",
+    "dual_path_residual",
+    "dual_path_dense",
+    "downsample",
+    "upsample",
+    "fusion",
+    "bottleneck_proj",
+    "final",
+})
+
+
+def _normalize_sigma_cond_conv_roles(roles) -> tuple[str, ...]:
+    if isinstance(roles, str):
+        raise ValueError("sigma_cond_conv_roles must be an iterable of role names, not a single string.")
+
+    normalized = tuple(roles)
+    invalid_roles = [role for role in normalized if role not in _VALID_SIGMA_COND_CONV_ROLES]
+    if invalid_roles:
+        valid_roles = ", ".join(sorted(_VALID_SIGMA_COND_CONV_ROLES))
+        raise ValueError(f"sigma_cond_conv_roles contains invalid roles {invalid_roles}; valid roles: {valid_roles}.")
+    return normalized
+
+
+class SigmaAgnosticConv2d(nn.Module):
+    def __init__(self,
+                 in_channels: int,
+                 out_channels: int,
+                 kernel_size: int,
+                 stride: int = 1,
+                 padding: int = 0,
+                 groups: int = 1,
+                 bias: bool = False):
+        super().__init__()
+        self.conv = nn.Conv2d(
+            in_channels=in_channels,
+            out_channels=out_channels,
+            kernel_size=kernel_size,
+            stride=stride,
+            padding=padding,
+            groups=groups,
+            bias=bias
+        )
+
+    @property
+    def weight(self) -> torch.nn.Parameter:
+        return self.conv.weight
+
+    @property
+    def bias(self) -> torch.nn.Parameter | None:
+        return self.conv.bias
+
+    def forward(self, x: torch.Tensor, sigma_emb: torch.Tensor | None = None) -> torch.Tensor:
+        return self.conv(x)
+
+
 class Factory:
     def __init__(self,
                  sigma_emb_dim,
@@ -59,17 +121,58 @@ class Factory:
                  rope_width=256,
                  rope_base=500.0,
                  router_temperature=1.0,
-                 collect_router_auxiliary_loss=True,):
+                 collect_router_auxiliary_loss=True,
+                 sigma_cond_conv_roles=("dual_path_spatial", "bottleneck_proj", "final"),):
         self.sigma_emb_dim = sigma_emb_dim
         self.convolution_kernel_group = convolution_kernel_group
         self.attn_head_dim = attn_head_dim
         self.router_temperature = router_temperature
         self.collect_router_auxiliary_loss = collect_router_auxiliary_loss
+        self.sigma_cond_conv_roles = _normalize_sigma_cond_conv_roles(sigma_cond_conv_roles)
+        self.sigma_cond_conv_role_set = set(self.sigma_cond_conv_roles)
         self.rope = RoPE2D(
             dim=self.attn_head_dim,
             height=rope_height,
             width=rope_width,
             base=rope_base
+        )
+
+    def uses_sigma_cond_conv(self, role: str | None) -> bool:
+        if role is not None and role not in _VALID_SIGMA_COND_CONV_ROLES:
+            raise ValueError(f"Unknown sigma-conditioned convolution role: {role!r}.")
+        return (
+            _SIGMA_COND_CONV_ROLE_ALL in self.sigma_cond_conv_role_set
+            or role in self.sigma_cond_conv_role_set
+        )
+
+    def get_conv(self,
+                 in_channels,
+                 out_channels,
+                 kernel_size,
+                 stride=1,
+                 padding=0,
+                 groups=1,
+                 bias=False,
+                 role: str | None = None):
+        if self.uses_sigma_cond_conv(role):
+            return self.get_condconv(
+                in_channels=in_channels,
+                out_channels=out_channels,
+                kernel_size=kernel_size,
+                stride=stride,
+                padding=padding,
+                groups=groups,
+                bias=bias
+            )
+
+        return SigmaAgnosticConv2d(
+            in_channels=in_channels,
+            out_channels=out_channels,
+            kernel_size=kernel_size,
+            stride=stride,
+            padding=padding,
+            groups=groups,
+            bias=bias
         )
 
     def get_condconv(self, in_channels, out_channels, kernel_size, stride=1, padding=0, groups=1, bias=False):
@@ -639,34 +742,39 @@ class DualPathBlock(nn.Module):
         super().__init__()
         assert res_channels % groups == 0, f"res_channels:{res_channels} must be divisible by groups:{groups}."
         self.res_channels = res_channels
-        self.conv1 = factory.get_condconv(in_channels=in_channels,
-                                          out_channels=res_channels,
-                                          kernel_size=1,
-                                          bias=False)
+        self.conv1 = factory.get_conv(in_channels=in_channels,
+                                      out_channels=res_channels,
+                                      kernel_size=1,
+                                      bias=False,
+                                      role="dual_path_input")
 
-        self.conv2 = factory.get_condconv(in_channels=res_channels,
-                                          out_channels=res_channels,
-                                          kernel_size=7,
-                                          padding=3,
-                                          groups=groups,
-                                          bias=False)
+        self.conv2 = factory.get_conv(in_channels=res_channels,
+                                      out_channels=res_channels,
+                                      kernel_size=7,
+                                      padding=3,
+                                      groups=groups,
+                                      bias=False,
+                                      role="dual_path_spatial")
 
         mid_channels = res_channels * dual_path_expansion_ratio
-        self.conv3_up = factory.get_condconv(in_channels=res_channels,
-                                             out_channels=mid_channels,
-                                             kernel_size=1,
-                                             bias=False)
+        self.conv3_up = factory.get_conv(in_channels=res_channels,
+                                         out_channels=mid_channels,
+                                         kernel_size=1,
+                                         bias=False,
+                                         role="dual_path_expand")
 
         self.act = factory.get_act()
 
-        self.conv3_res = factory.get_condconv(in_channels=mid_channels,
-                                              out_channels=res_channels,
-                                              kernel_size=1,
-                                              bias=False)
-        self.conv3_dense = factory.get_condconv(in_channels=mid_channels,
-                                                out_channels=dense_inc,
-                                                kernel_size=1,
-                                                bias=False)
+        self.conv3_res = factory.get_conv(in_channels=mid_channels,
+                                          out_channels=res_channels,
+                                          kernel_size=1,
+                                          bias=False,
+                                          role="dual_path_residual")
+        self.conv3_dense = factory.get_conv(in_channels=mid_channels,
+                                            out_channels=dense_inc,
+                                            kernel_size=1,
+                                            bias=False,
+                                            role="dual_path_dense")
 
         self.gamma_res = nn.Parameter(1e-6 * torch.ones(res_channels), requires_grad=True)
 
@@ -753,14 +861,15 @@ class DownsampleLayer(nn.Module):
         self.out_channels = out_channels
         self.dense_inc = dense_inc
 
-        self.conv = factory.get_condconv(
+        self.conv = factory.get_conv(
             in_channels=in_channels,
             out_channels=out_channels + dense_inc,
             kernel_size=2,
             stride=2,
             padding=0,
             groups=1,
-            bias=False
+            bias=False,
+            role="downsample"
         )
 
     def forward(self, x: torch.Tensor, sigma_emb: torch.Tensor) -> torch.Tensor:
@@ -779,23 +888,29 @@ class PixelShuffleUpsampleLayer(nn.Module):
 
         inner_out = target_out * expansion
 
-        self.conv = factory.get_condconv(
+        self.conv = factory.get_conv(
             in_channels=in_channels,
             out_channels=inner_out,
             kernel_size=3,
             stride=1,
             padding=1,
             groups=1,
-            bias=False
+            bias=False,
+            role="upsample"
         )
 
         self.pixel_shuffle = nn.PixelShuffle(upscale_factor=2)
         self._init_weights()
 
     def _init_weights(self):
-        if isinstance(self.conv, SigmaCondConv2d):
-            for i in range(self.conv.num_experts):
-                self._icnr_init(self.conv.weight[i], scale=2)
+        weight = self.conv.weight
+        if weight.ndim == 5:
+            for expert_weight in weight:
+                self._icnr_init(expert_weight, scale=2)
+        elif weight.ndim == 4:
+            self._icnr_init(weight, scale=2)
+        else:
+            raise ValueError(f"Expected 4D or 5D upsample conv weight, got shape {tuple(weight.shape)}.")
 
     def _icnr_init(self, tensor, scale=2):
         out_c, in_c, k, k = tensor.shape
@@ -821,12 +936,13 @@ class FeatureFusionBlock(nn.Module):
                  out_channels,
                  factory: Factory, ):
         super().__init__()
-        self.conv = factory.get_condconv(
+        self.conv = factory.get_conv(
             in_channels=in_channels,
             out_channels=out_channels,
             kernel_size=1,
             groups=1,
             bias=False,
+            role="fusion"
         )
         self.act = factory.get_act()
 
@@ -989,14 +1105,15 @@ class BottleneckTransformerStage(nn.Module):
         super().__init__()
         self.gradient_checkpointing = bool(gradient_checkpointing)
 
-        self.proj_in = factory.get_condconv(
+        self.proj_in = factory.get_conv(
             in_channels=in_channels,
             out_channels=inner_channels,
             kernel_size=1,
             stride=1,
             padding=0,
             groups=1,
-            bias=False
+            bias=False,
+            role="bottleneck_proj"
         )
 
         self.layers = nn.ModuleList([
@@ -1018,14 +1135,15 @@ class BottleneckTransformerStage(nn.Module):
             for _ in range(num_layers)
         ])
 
-        self.proj_out = factory.get_condconv(
+        self.proj_out = factory.get_conv(
             in_channels=inner_channels,
             out_channels=out_channels,
             kernel_size=1,
             stride=1,
             padding=0,
             groups=1,
-            bias=False
+            bias=False,
+            role="bottleneck_proj"
         )
 
         self.trans_scale = nn.Parameter(1e-2 * torch.ones(inner_channels), requires_grad=True)
@@ -1068,14 +1186,15 @@ class Stem(nn.Module):
 
         assert in_channels == 3, "in_channels should be 3."
 
-        self.conv = factory.get_condconv(
+        self.conv = factory.get_conv(
             in_channels=in_channels,
             out_channels=out_channels,
             kernel_size=3,
             stride=1,
             padding=1,
             groups=1,
-            bias=False
+            bias=False,
+            role="stem"
         )
 
     def forward(self, x: torch.Tensor, sigma_emb: torch.Tensor) -> torch.Tensor:
@@ -1089,14 +1208,15 @@ class SigmaToRGB(nn.Module):
                  factory: Factory, ):
         super().__init__()
         assert out_channels == 3, "out_channels should be 3."
-        self.conv = factory.get_condconv(
+        self.conv = factory.get_conv(
             in_channels=in_channels,
             out_channels=out_channels,
             kernel_size=3,
             stride=1,
             padding=1,
             groups=1,
-            bias=False
+            bias=False,
+            role="final"
         )
 
     def forward(self, x: torch.Tensor, sigma_emb: torch.Tensor):
@@ -1125,7 +1245,8 @@ class DiffusionTransUNet(nn.Module):
             rope_width=rope_width,
             rope_base=c.rope_base,
             router_temperature=c.router_temperature,
-            collect_router_auxiliary_loss=c.collect_router_auxiliary_loss
+            collect_router_auxiliary_loss=c.collect_router_auxiliary_loss,
+            sigma_cond_conv_roles=c.sigma_cond_conv_roles
         )
         self.sigma_embedding = factory.get_sigma_embedding(
             hidden_dim=c.sigma_hidden_dim,
