@@ -93,7 +93,7 @@ class TrainConfig:
     compile_suppress_errors: bool = False
     gradient_checkpointing: bool = _MODEL_DEFAULTS.gradient_checkpointing
     use_ortho_auxiliary_loss: bool = True
-    use_router_auxiliary_loss: bool = False
+    use_router_auxiliary_loss: bool = _MODEL_DEFAULTS.collect_router_auxiliary_loss
 
     sigma_emb_dim: int = _MODEL_DEFAULTS.sigma_emb_dim
     num_experts: int = _MODEL_DEFAULTS.num_experts
@@ -252,6 +252,16 @@ def create_model(config: TrainConfig) -> DiffusionTransUNet:
     overrides = {name: getattr(config, name) for name in _MODEL_CONFIG_FIELDS}
     overrides["collect_router_auxiliary_loss"] = config.use_router_auxiliary_loss
     return DiffusionTransUNet(config=replace(TransUNetConfig(), **overrides))
+
+
+def count_model_parameters(model: torch.nn.Module) -> dict[str, int]:
+    total = sum(param.numel() for param in model.parameters())
+    trainable = sum(param.numel() for param in model.parameters() if param.requires_grad)
+    return {
+        "total": total,
+        "trainable": trainable,
+        "non_trainable": total - trainable,
+    }
 
 
 def create_optimizer(model: torch.nn.Module, config: TrainConfig) -> torch.optim.Optimizer:
@@ -450,6 +460,14 @@ def train(config: TrainConfig) -> EDMTrainer:
     if config.init_from is not None:
         load_model_weights(config.init_from, model, strict=config.strict_init)
         print(f"Initialized model weights from: {config.init_from}")
+
+    parameter_counts = count_model_parameters(model)
+    print(
+        "Model parameters: "
+        f"total={parameter_counts['total']:,}, "
+        f"trainable={parameter_counts['trainable']:,}, "
+        f"non_trainable={parameter_counts['non_trainable']:,}"
+    )
 
     optimizer = create_optimizer(model, config)
     trainer = EDMTrainer(model, optimizer, create_edm_config(config), device=device)

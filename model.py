@@ -38,7 +38,7 @@ class TransUNetConfig:
     router_temperature: float = 1.0
     router_balance_weight: float = 1e-6
     router_entropy_weight: float = 0.0
-    collect_router_auxiliary_loss: bool = False
+    collect_router_auxiliary_loss: bool = True
     sigma_cond_conv_roles: tuple[str, ...] = ("dual_path_spatial", "bottleneck_proj", "final")
     gradient_checkpointing: bool = False
 
@@ -543,9 +543,11 @@ class SigmaCondConv2d(nn.Module):
         w_per_channel = w.permute(1, 0, 2, 3, 4).reshape(out_c, n_exp, -1)
         w_norm = F.normalize(w_per_channel, p=2, dim=2, eps=1e-6)
         gram = torch.bmm(w_norm, w_norm.transpose(1, 2).contiguous())
-        off_diag = gram * self.ortho_offdiag_mask.to(dtype=gram.dtype, device=gram.device)
+        offdiag_mask = self.ortho_offdiag_mask.to(dtype=gram.dtype, device=gram.device)
+        off_diag = gram * offdiag_mask
+        offdiag_count = offdiag_mask.sum().clamp_min(1.0)
 
-        return off_diag.square().mean()
+        return off_diag.square().sum(dim=(1, 2)).div(offdiag_count).mean()
 
     def set_router_auxiliary_loss_enabled(self, enabled: bool):
         self.collect_router_auxiliary_loss = bool(enabled)
@@ -1466,11 +1468,14 @@ class DiffusionTransUNet(nn.Module):
         if ortho_weight <= 0:
             return next(self.parameters()).new_zeros(())
 
+        if not self.cond_conv_layers:
+            return next(self.parameters()).new_zeros(())
+
         ortho_loss_total = next(self.parameters()).new_zeros(())
         for module in self.cond_conv_layers:
             ortho_loss_total += module.get_ortho_loss()
 
-        return ortho_weight * ortho_loss_total
+        return ortho_weight * ortho_loss_total / len(self.cond_conv_layers)
 
     def get_router_auxiliary_loss(self, balance_weight=None, entropy_weight=None):
         c = self.config
@@ -1484,6 +1489,7 @@ class DiffusionTransUNet(nn.Module):
             return next(self.parameters()).new_zeros(())
 
         router_loss_total = next(self.parameters()).new_zeros(())
+        router_loss_count = 0
         for module in self.cond_conv_layers:
             router_loss = module.get_router_loss(
                 balance_weight=balance_weight,
@@ -1491,5 +1497,9 @@ class DiffusionTransUNet(nn.Module):
             )
             if router_loss is not None:
                 router_loss_total = router_loss_total + router_loss
+                router_loss_count += 1
 
-        return router_loss_total
+        if router_loss_count == 0:
+            return router_loss_total
+
+        return router_loss_total / router_loss_count
