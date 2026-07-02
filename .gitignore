@@ -218,3 +218,17 @@ __marimo__/
 .streamlit/secrets.toml
 /.vscode
 /generated_fractals
+
+# Training artifacts
+/checkpoints
+/outputs
+/runs
+/wandb
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+
+# Local acceleration caches
+/.cache
+/.triton

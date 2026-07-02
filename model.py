@@ -1324,7 +1324,7 @@ class DiffusionTransUNet(nn.Module):
         for module in self.cond_conv_layers:
             module.set_router_auxiliary_loss_enabled(enabled)
 
-    def get_auxiliary_loss(self, ortho_weight=None):
+    def get_ortho_auxiliary_loss(self, ortho_weight=None):
         ortho_weight = self.config.ortho_weight if ortho_weight is None else ortho_weight
         if ortho_weight <= 0:
             return next(self.parameters()).new_zeros(())

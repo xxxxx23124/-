@@ -1,12 +1,45 @@
 from __future__ import annotations
 
+import platform
+import warnings
+from collections.abc import Mapping
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 import torch
 import torch.nn as nn
+
+
+@dataclass
+class TorchCompileConfig:
+    """Configuration for optional torch.compile acceleration."""
+
+    enabled: bool = True
+    backend: str = "inductor"
+    mode: str | None = "default"
+    fullgraph: bool = False
+    dynamic: bool | None = None
+    require_cuda: bool = True
+    disable_on_windows: bool = True
+    suppress_errors: bool = True
+    fallback_to_eager: bool = True
+    warn_on_skip: bool = True
+
+    def validate(self) -> None:
+        if not isinstance(self.enabled, bool):
+            raise TypeError("torch_compile.enabled must be a bool.")
+        if self.backend is not None and not isinstance(self.backend, str):
+            raise TypeError("torch_compile.backend must be a string or None.")
+        if isinstance(self.backend, str) and not self.backend:
+            raise ValueError("torch_compile.backend must not be empty.")
+        if self.mode is not None and not isinstance(self.mode, str):
+            raise TypeError("torch_compile.mode must be a string or None.")
+        if isinstance(self.mode, str) and not self.mode:
+            raise ValueError("torch_compile.mode must not be empty.")
+        if self.dynamic is not None and not isinstance(self.dynamic, bool):
+            raise TypeError("torch_compile.dynamic must be a bool or None.")
 
 
 @dataclass
@@ -26,7 +59,8 @@ class EDMConfig:
     s_noise: float = 1.0
     noise_conditioning: str = "edm"  # "edm" uses log(sigma) / 4, "sigma" passes sigma directly.
     clamp_training_sigmas: bool = True
-    use_auxiliary_loss: bool = True
+    use_ortho_auxiliary_loss: bool = True
+    use_auxiliary_loss: bool | None = None  # Backward-compatible alias for use_ortho_auxiliary_loss.
     use_router_auxiliary_loss: bool = False
     gradient_accumulation_steps: int = 1
     max_grad_norm: float | None = None
@@ -35,8 +69,17 @@ class EDMConfig:
     allow_tf32: bool = False
     image_key: str | None = None
     non_blocking_to_device: bool = True
+    torch_compile: TorchCompileConfig | Mapping[str, Any] | None = field(default_factory=TorchCompileConfig)
 
     def validate(self) -> None:
+        if isinstance(self.torch_compile, Mapping):
+            self.torch_compile = TorchCompileConfig(**self.torch_compile)
+        if self.torch_compile is None:
+            self.torch_compile = TorchCompileConfig(enabled=False)
+        self.torch_compile.validate()
+        if self.use_auxiliary_loss is not None:
+            self.use_ortho_auxiliary_loss = bool(self.use_auxiliary_loss)
+
         if self.sigma_data <= 0:
             raise ValueError("sigma_data must be positive.")
         if self.p_std <= 0:
@@ -89,7 +132,29 @@ def _as_batch_sigma(sigma: torch.Tensor | float,
 
 
 def _raw_model(model: nn.Module) -> nn.Module:
+    model = _unwrap_compiled_module(model)
     return model.model if isinstance(model, EDMPrecond) else model
+
+
+def _unwrap_compiled_module(model: nn.Module) -> nn.Module:
+    while hasattr(model, "_orig_mod"):
+        original = getattr(model, "_orig_mod")
+        if original is model:
+            break
+        model = original
+    return model
+
+
+def _as_edm_precond(model: nn.Module) -> EDMPrecond | None:
+    model = _unwrap_compiled_module(model)
+    return model if isinstance(model, EDMPrecond) else None
+
+
+def _use_ortho_auxiliary_loss(config: EDMConfig) -> bool:
+    legacy_enabled = getattr(config, "use_auxiliary_loss", None)
+    if legacy_enabled is not None:
+        return bool(legacy_enabled)
+    return bool(config.use_ortho_auxiliary_loss)
 
 
 def set_router_auxiliary_loss_enabled(model: nn.Module, enabled: bool) -> bool:
@@ -118,6 +183,65 @@ def _set_tf32_enabled(enabled: bool) -> None:
     except AttributeError:
         torch.backends.cuda.matmul.allow_tf32 = enabled
         torch.backends.cudnn.allow_tf32 = enabled
+
+
+def _module_device(model: nn.Module) -> torch.device:
+    raw = _raw_model(model)
+    try:
+        return next(raw.parameters()).device
+    except StopIteration:
+        try:
+            return next(raw.buffers()).device
+        except StopIteration:
+            return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+
+def compile_model_for_edm(model: nn.Module,
+                          config: TorchCompileConfig) -> tuple[nn.Module, bool, str | None]:
+    """Compile an EDM callable when the platform supports torch.compile well."""
+    config.validate()
+    if not config.enabled:
+        return model, False, "disabled"
+
+    def skip(reason: str) -> tuple[nn.Module, bool, str]:
+        if config.warn_on_skip:
+            warnings.warn(f"torch.compile skipped: {reason}", RuntimeWarning, stacklevel=2)
+        return model, False, reason
+
+    if not hasattr(torch, "compile"):
+        return skip("current PyTorch build does not provide torch.compile")
+    if config.disable_on_windows and platform.system().lower().startswith("win"):
+        return skip("disabled on Windows; use the Linux Docker environment for torch.compile")
+
+    device = _module_device(model)
+    if config.require_cuda and device.type != "cuda":
+        return skip(f"requires CUDA device, got {device.type}")
+
+    if config.suppress_errors:
+        try:
+            import torch._dynamo
+
+            torch._dynamo.config.suppress_errors = True
+        except Exception:
+            pass
+
+    compile_kwargs: dict[str, Any] = {
+        "backend": config.backend,
+        "fullgraph": config.fullgraph,
+    }
+    if config.mode is not None:
+        compile_kwargs["mode"] = config.mode
+    if config.dynamic is not None:
+        compile_kwargs["dynamic"] = config.dynamic
+
+    try:
+        compiled = torch.compile(model, **compile_kwargs)
+    except Exception as exc:
+        if not config.fallback_to_eager:
+            raise
+        return skip(f"failed to initialize torch.compile: {exc}")
+
+    return compiled, True, None
 
 
 class EDMPrecond(nn.Module):
@@ -160,7 +284,7 @@ def sample_training_sigmas(batch_size: int,
     return sigmas
 
 
-def edm_loss(denoiser: EDMPrecond,
+def edm_loss(denoiser: nn.Module | EDMPrecond,
              images: torch.Tensor,
              config: EDMConfig | None = None,
              *,
@@ -168,7 +292,8 @@ def edm_loss(denoiser: EDMPrecond,
              noise: torch.Tensor | None = None,
              sigmas: torch.Tensor | None = None) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Compute the weighted EDM denoising loss for clean images in [-1, 1]."""
-    config = config or denoiser.config
+    precond = _as_edm_precond(denoiser)
+    config = config or (precond.config if precond is not None else EDMConfig())
     config.validate()
 
     images = images.float()
@@ -215,11 +340,11 @@ def get_auxiliary_losses(model: nn.Module,
     total = torch.zeros((), device=device, dtype=dtype)
     logs: dict[str, torch.Tensor] = {}
 
-    if config.use_auxiliary_loss and hasattr(raw, "get_auxiliary_loss"):
-        aux_loss = raw.get_auxiliary_loss()
-        if aux_loss is not None:
-            total = total + aux_loss
-            logs["auxiliary_loss"] = aux_loss.detach()
+    if _use_ortho_auxiliary_loss(config) and hasattr(raw, "get_ortho_auxiliary_loss"):
+        ortho_loss = raw.get_ortho_auxiliary_loss()
+        if ortho_loss is not None:
+            total = total + ortho_loss
+            logs["ortho_auxiliary_loss"] = ortho_loss.detach()
 
     if config.use_router_auxiliary_loss and hasattr(raw, "get_router_auxiliary_loss"):
         router_loss = raw.get_router_auxiliary_loss()
@@ -325,6 +450,10 @@ class EDMTrainer:
         _set_tf32_enabled(self.config.allow_tf32)
 
         set_router_auxiliary_loss_enabled(self.model, self.config.use_router_auxiliary_loss)
+        self.forward_denoiser, self.torch_compile_enabled, self.torch_compile_skip_reason = compile_model_for_edm(
+            self.denoiser,
+            self.config.torch_compile,
+        )
         self.ema = EMAModel(self.model, self.config.ema_decay) if self.config.ema_decay is not None else None
         self.optimizer.zero_grad(set_to_none=True)
 
@@ -370,7 +499,7 @@ class EDMTrainer:
         self.model.train()
         images = self.prepare_images(batch)
 
-        loss, logs = edm_loss(self.denoiser, images, self.config, generator=generator)
+        loss, logs = edm_loss(self.forward_denoiser, images, self.config, generator=generator)
         aux_loss, aux_logs = get_auxiliary_losses(self.model, self.config, images.device, images.dtype)
         total_loss = loss + aux_loss
 
@@ -392,6 +521,7 @@ class EDMTrainer:
             "micro_step": self.micro_step,
             "accumulated_steps": self._accumulated_steps,
             "grad_norm": grad_norm,
+            "torch_compile_enabled": self.torch_compile_enabled,
             "sigma_mean": float(logs["sigma_mean"].cpu()),
             "sigma_min": float(logs["sigma_min"].cpu()),
             "sigma_max": float(logs["sigma_max"].cpu()),
@@ -477,7 +607,7 @@ class EDMTrainer:
         ctx = self.ema.average_parameters(self.model) if use_ema and self.ema is not None else nullcontext()
         with ctx:
             return sample_edm(
-                self.denoiser,
+                self.forward_denoiser,
                 shape,
                 self.config,
                 device=self.device,
@@ -524,20 +654,23 @@ def sample_edm(model: nn.Module | EDMPrecond,
                latents: torch.Tensor | None = None,
                clamp: bool = False,
                num_steps: int | None = None) -> torch.Tensor:
-    config = config or (model.config if isinstance(model, EDMPrecond) else EDMConfig())
+    precond_model = _as_edm_precond(model)
+    config = config or (precond_model.config if precond_model is not None else EDMConfig())
     config.validate()
-    if isinstance(model, EDMPrecond):
-        model.config = config
+    if precond_model is not None:
+        precond_model.config = config
         denoiser = model
+        state_module = precond_model
     else:
         denoiser = EDMPrecond(model, config)
+        state_module = denoiser
     raw = _raw_model(denoiser)
     device = torch.device(device) if device is not None else next(raw.parameters()).device
     dtype = torch.float32
 
     was_training = raw.training
     previous_router_enabled = _get_router_auxiliary_loss_enabled(denoiser)
-    denoiser.eval()
+    state_module.eval()
     set_router_auxiliary_loss_enabled(denoiser, False)
 
     try:
@@ -581,7 +714,7 @@ def sample_edm(model: nn.Module | EDMPrecond,
             x = x.clamp(-1.0, 1.0)
         return x
     finally:
-        denoiser.train(was_training)
+        state_module.train(was_training)
         restore_router_enabled = config.use_router_auxiliary_loss
         if previous_router_enabled is not None:
             restore_router_enabled = previous_router_enabled

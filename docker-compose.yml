@@ -1,0 +1,32 @@
+services:
+  diffusion-toybox:
+    build:
+      context: .
+      args:
+        CUDA_VERSION: "12.6.3"
+        UBUNTU_VERSION: "24.04"
+        PYTHON_VERSION: "3.12"
+        PYTORCH_INDEX_URL: "https://download.pytorch.org/whl/cu126"
+        PYTORCH_PRE: "false"
+    image: diffusion-toybox:cuda126
+    working_dir: /workspace/DiffusionToybox
+    command: python docker/verify_cuda.py
+    volumes:
+      - .:/workspace/DiffusionToybox
+      - torch-cache:/root/.cache/torch
+      - triton-cache:/root/.triton
+      - pip-cache:/root/.cache/pip
+    shm_size: "16gb"
+    tty: true
+    stdin_open: true
+    environment:
+      NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+      TORCH_CUDA_ARCH_LIST: "8.9"
+      PYTHONUNBUFFERED: "1"
+    gpus: all
+
+volumes:
+  torch-cache:
+  triton-cache:
+  pip-cache:
