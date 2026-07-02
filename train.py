@@ -5,7 +5,7 @@ import math
 import random
 import time
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +25,29 @@ except ImportError:  # pragma: no cover - numpy is listed in requirements.
     np = None
 
 
+_MODEL_DEFAULTS = TransUNetConfig()
+_MODEL_CONFIG_FIELDS = (
+    "image_size",
+    "sigma_emb_dim",
+    "num_experts",
+    "router_temperature",
+    "ortho_weight",
+    "router_balance_weight",
+    "router_entropy_weight",
+    "gradient_checkpointing",
+)
+
+
+def _default_square_image_size(config: TransUNetConfig) -> int:
+    image_size = config.image_size
+    if isinstance(image_size, int):
+        return image_size
+    height, width = image_size
+    if height != width:
+        raise ValueError("TrainConfig only exposes square image_size defaults.")
+    return int(height)
+
+
 @dataclass
 class TrainConfig:
     data_root: str | None = "generated_fractals/images"
@@ -33,7 +56,7 @@ class TrainConfig:
     init_from: str | None = None
     strict_init: bool = True
 
-    image_size: int = 128
+    image_size: int = _default_square_image_size(_MODEL_DEFAULTS)
     total_steps: int = 200_000
     batch_size: int = 16
     gradient_accumulation_steps: int = 8
@@ -67,16 +90,16 @@ class TrainConfig:
     compile_mode: str | None = "default"
     compile_disable_on_windows: bool = True
     compile_suppress_errors: bool = False
-    gradient_checkpointing: bool = False
+    gradient_checkpointing: bool = _MODEL_DEFAULTS.gradient_checkpointing
     use_ortho_auxiliary_loss: bool = True
     use_router_auxiliary_loss: bool = False
 
-    sigma_emb_dim: int = 128
-    num_experts: int = 4
-    router_temperature: float = 1.0
-    ortho_weight: float = 1.0e-6
-    router_balance_weight: float = 1.0e-6
-    router_entropy_weight: float = 0.0
+    sigma_emb_dim: int = _MODEL_DEFAULTS.sigma_emb_dim
+    num_experts: int = _MODEL_DEFAULTS.num_experts
+    router_temperature: float = _MODEL_DEFAULTS.router_temperature
+    ortho_weight: float = _MODEL_DEFAULTS.ortho_weight
+    router_balance_weight: float = _MODEL_DEFAULTS.router_balance_weight
+    router_entropy_weight: float = _MODEL_DEFAULTS.router_entropy_weight
 
     log_every: int = 50
     sample_every: int = 1_000
@@ -224,18 +247,9 @@ def create_dataloader(config: TrainConfig, device: torch.device) -> DataLoader:
 
 
 def create_model(config: TrainConfig) -> DiffusionTransUNet:
-    model_config = TransUNetConfig(
-        image_size=config.image_size,
-        sigma_emb_dim=config.sigma_emb_dim,
-        num_experts=config.num_experts,
-        router_temperature=config.router_temperature,
-        ortho_weight=config.ortho_weight,
-        router_balance_weight=config.router_balance_weight,
-        router_entropy_weight=config.router_entropy_weight,
-        collect_router_auxiliary_loss=config.use_router_auxiliary_loss,
-        gradient_checkpointing=config.gradient_checkpointing,
-    )
-    return DiffusionTransUNet(config=model_config)
+    overrides = {name: getattr(config, name) for name in _MODEL_CONFIG_FIELDS}
+    overrides["collect_router_auxiliary_loss"] = config.use_router_auxiliary_loss
+    return DiffusionTransUNet(config=replace(TransUNetConfig(), **overrides))
 
 
 def create_optimizer(model: torch.nn.Module, config: TrainConfig) -> torch.optim.Optimizer:
