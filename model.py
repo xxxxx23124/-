@@ -1106,10 +1106,9 @@ class DiffusionTransUNet(nn.Module):
     def __init__(self,
                  in_channels=3,
                  out_channels=3,
-                 sigma_emb_dim=128,
                  config: TransUNetConfig | None = None):
         super().__init__()
-        self.config = config or TransUNetConfig(sigma_emb_dim=sigma_emb_dim)
+        self.config = config or TransUNetConfig()
         self._validate_config()
         self.sigma_emb_dim = self.config.sigma_emb_dim
 
