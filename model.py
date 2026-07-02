@@ -20,6 +20,7 @@ class TransUNetConfig:
     rope_max_size: int | tuple[int, int] | None = None
     groups: int = 4
     dense_inc: int = 12
+    dual_path_expansion_ratio: int = 4
     stem_channels: int = 48
     encoder_channels: tuple[int, ...] = (48, 96, 220)
     encoder_blocks: tuple[int, ...] = (1, 2, 3)
@@ -634,7 +635,7 @@ class DualPathBlock(nn.Module):
                  dense_inc: int,
                  groups: int,
                  factory: Factory,
-                 expansion_ratio: int = 4, ):
+                 dual_path_expansion_ratio: int = 4, ):
         super().__init__()
         assert res_channels % groups == 0, f"res_channels:{res_channels} must be divisible by groups:{groups}."
         self.res_channels = res_channels
@@ -650,7 +651,7 @@ class DualPathBlock(nn.Module):
                                           groups=groups,
                                           bias=False)
 
-        mid_channels = res_channels * expansion_ratio
+        mid_channels = res_channels * dual_path_expansion_ratio
         self.conv3_up = factory.get_condconv(in_channels=res_channels,
                                              out_channels=mid_channels,
                                              kernel_size=1,
@@ -703,7 +704,7 @@ class DualPathStage(nn.Module):
                  groups: int,
                  factory: Factory,
                  gradient_checkpointing: bool = False,
-                 expansion_ratio: int = 4):
+                 dual_path_expansion_ratio: int = 4):
         super().__init__()
 
         initial_dense = in_channels - res_channels
@@ -721,7 +722,7 @@ class DualPathStage(nn.Module):
                 dense_inc=dense_inc,
                 groups=groups,
                 factory=factory,
-                expansion_ratio=expansion_ratio
+                dual_path_expansion_ratio=dual_path_expansion_ratio
             )
             self.blocks.append(block)
             current_channels += dense_inc
@@ -876,7 +877,7 @@ class AttentiveDualPathStage(nn.Module):
                  factory: Factory,
                  attn_heads: int | None = None,
                  gradient_checkpointing: bool = False,
-                 expansion_ratio: int = 4):
+                 dual_path_expansion_ratio: int = 4):
         super().__init__()
         self.stage = DualPathStage(
             in_channels=in_channels,
@@ -886,7 +887,7 @@ class AttentiveDualPathStage(nn.Module):
             groups=groups,
             factory=factory,
             gradient_checkpointing=gradient_checkpointing,
-            expansion_ratio=expansion_ratio
+            dual_path_expansion_ratio=dual_path_expansion_ratio
         )
         self.out_channels = self.stage.out_channels
         self.attn = (
@@ -1151,7 +1152,8 @@ class DiffusionTransUNet(nn.Module):
                 groups=c.groups,
                 factory=factory,
                 attn_heads=attn_heads,
-                gradient_checkpointing=c.gradient_checkpointing
+                gradient_checkpointing=c.gradient_checkpointing,
+                dual_path_expansion_ratio=c.dual_path_expansion_ratio
             )
             self.encoder_stages.append(stage)
             current_channels = stage.out_channels
@@ -1197,7 +1199,8 @@ class DiffusionTransUNet(nn.Module):
                 groups=c.groups,
                 factory=factory,
                 attn_heads=attn_heads,
-                gradient_checkpointing=c.gradient_checkpointing
+                gradient_checkpointing=c.gradient_checkpointing,
+                dual_path_expansion_ratio=c.dual_path_expansion_ratio
             )
             self.decoder_stages.append(stage)
             current_channels = stage.out_channels
@@ -1226,6 +1229,10 @@ class DiffusionTransUNet(nn.Module):
             raise ValueError("attn_head_dim must be divisible by 4 for RoPE2D.")
         if c.router_temperature <= 0:
             raise ValueError("router_temperature must be positive.")
+        if not isinstance(c.dual_path_expansion_ratio, int) or isinstance(c.dual_path_expansion_ratio, bool):
+            raise ValueError("dual_path_expansion_ratio must be an integer.")
+        if c.dual_path_expansion_ratio <= 0:
+            raise ValueError("dual_path_expansion_ratio must be positive.")
         if c.ortho_weight < 0:
             raise ValueError("ortho_weight must be non-negative.")
         if c.router_balance_weight < 0 or c.router_entropy_weight < 0:
