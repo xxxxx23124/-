@@ -73,12 +73,14 @@ def build_parser() -> argparse.ArgumentParser:
     add_bool_argument(edm, "channels_last", defaults.channels_last, "Use channels-last memory format.")
     add_bool_argument(edm, "torch_compile", defaults.torch_compile, "Use torch.compile when supported.")
     edm.add_argument("--compile-mode", type=optional_str, default=defaults.compile_mode)
+    add_bool_argument(edm, "compile_suppress_errors", defaults.compile_suppress_errors, "Suppress torch.compile errors and fall back silently.")
     add_bool_argument(
         edm,
         "compile_disable_on_windows",
         defaults.compile_disable_on_windows,
         "Skip torch.compile on Windows hosts.",
     )
+    add_bool_argument(edm, "gradient_checkpointing", defaults.gradient_checkpointing, "Recompute activations during backward to reduce VRAM use at the cost of speed.")
     add_bool_argument(edm, "use_ortho_auxiliary_loss", defaults.use_ortho_auxiliary_loss, "Use CondConv orthogonal auxiliary loss.")
     add_bool_argument(edm, "use_router_auxiliary_loss", defaults.use_router_auxiliary_loss, "Use router balance/entropy auxiliary loss.")
 
@@ -104,6 +106,7 @@ def build_parser() -> argparse.ArgumentParser:
     runtime.add_argument("--seed", type=int, default=defaults.seed)
     runtime.add_argument("--sample-seed", type=int, default=defaults.sample_seed)
     runtime.add_argument("--device", type=str, default=defaults.device)
+    add_bool_argument(runtime, "profile_timing", defaults.profile_timing, "Synchronize CUDA and report data/train timing for bottleneck diagnosis.")
     return parser
 
 

@@ -1,6 +1,6 @@
 # DiffusionToybox
 
-继承来自 experiment/DDPM 的实践，将更规范项目。
+继承来自 https://github.com/xxxxx23124/collect.git 的 experiment/DDPM 的模型实践。
 
 ## EDM 训练与采样
 
@@ -75,8 +75,9 @@ python main.py --data-root generated_fractals/images --output-dir runs/fractal_e
 - AdamW：`lr=1e-4`、`betas=(0.9, 0.95)`、`weight_decay=1e-4`、`foreach=False`，尽量避免 foreach 额外占显存。
 - scheduler：2000 step warmup + cosine decay，最低学习率为初始学习率的 0.1。
 - EMA：`--ema-decay 0.999`，默认采样使用 EMA 权重。
-- 默认开启 `channels_last`、TF32、Docker/Linux CUDA 下的 `torch.compile`；Windows 主机默认跳过 compile。
+- 默认开启 `channels_last`、TF32、Docker/Linux CUDA 下的 `torch.compile`；Windows 主机默认跳过 compile。`torch.compile` 默认不再静默 suppress Dynamo 错误，方便发现真实回退原因。
 - 默认开启 orthogonal auxiliary loss，关闭更占显存的 router auxiliary loss。
+- 默认关闭 activation checkpointing；如果显存不足，可以加 `--gradient-checkpointing`，但它会用 backward 重算换显存，训练会明显变慢。
 
 如果显存足够，可以提高单次 batch，保持 `--grad-accum 8`：
 
@@ -101,13 +102,34 @@ config = EDMConfig(
         "dynamic": None,
         "require_cuda": True,
         "disable_on_windows": True,
-        "suppress_errors": True,
+        "suppress_errors": False,
         "fallback_to_eager": True,
     }
 )
 ```
 
-训练时会编译 EDM denoiser 的 forward 路径，同时保留原始模型用于 optimizer、EMA 和 auxiliary loss。Windows 上 PyTorch Inductor/Triton 支持不稳定，所以默认跳过并 fallback 到 eager；Docker/Linux/CUDA 环境会默认尝试编译。
+训练时会编译 EDM denoiser 的 forward 路径，同时保留原始模型用于 optimizer、EMA 和 auxiliary loss。Windows 上 PyTorch Inductor/Triton 支持不稳定，所以默认跳过并 fallback 到 eager；Docker/Linux/CUDA 环境会默认尝试编译。如果确实想让 Dynamo 静默回退，可以显式加 `--compile-suppress-errors`。
+
+## 训练速度诊断
+
+如果训练看起来很慢，建议先跑一个短诊断，避免 step 0 采样和 checkpoint 保存干扰测速：
+
+```bash
+docker compose run --rm diffusion-toybox python main.py \
+  --data-root generated_fractals/images \
+  --output-dir runs/debug_speed \
+  --batch-size 16 --grad-accum 8 --total-steps 5 \
+  --no-sample-at-step-zero --sample-every 0 --save-every 0 --no-save-at-end \
+  --profile-timing
+```
+
+观察启动日志和进度条：
+
+- `Training setup` 应该显示 `device=cuda`，并打印 `CUDA device`；否则容器没有拿到 GPU。
+- `Runtime flags` 会显示 `gradient_checkpointing=False`、`compile_suppress_errors=False` 等关键性能开关。
+- `train_s` 是单个 micro-batch 的同步训练时间，`img_s` 是按当前 batch 估算的吞吐。
+- 如果第一次很慢、后面变快，通常是 `torch.compile` 首次编译；如果一直慢，再对比 `--no-torch-compile`。
+- 如果显存还有很多但训练慢，保持默认的 `--no-gradient-checkpointing`；如果 OOM，再启用 `--gradient-checkpointing`。
 
 ## Docker CUDA 环境
 

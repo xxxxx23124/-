@@ -23,7 +23,7 @@ class TorchCompileConfig:
     dynamic: bool | None = None
     require_cuda: bool = True
     disable_on_windows: bool = True
-    suppress_errors: bool = True
+    suppress_errors: bool = False
     fallback_to_eager: bool = True
     warn_on_skip: bool = True
 
@@ -40,6 +40,9 @@ class TorchCompileConfig:
             raise ValueError("torch_compile.mode must not be empty.")
         if self.dynamic is not None and not isinstance(self.dynamic, bool):
             raise TypeError("torch_compile.dynamic must be a bool or None.")
+        for name in ("require_cuda", "disable_on_windows", "suppress_errors", "fallback_to_eager", "warn_on_skip"):
+            if not isinstance(getattr(self, name), bool):
+                raise TypeError(f"torch_compile.{name} must be a bool.")
 
 
 @dataclass

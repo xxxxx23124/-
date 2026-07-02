@@ -38,6 +38,7 @@ class TransUNetConfig:
     router_balance_weight: float = 1e-6
     router_entropy_weight: float = 0.0
     collect_router_auxiliary_loss: bool = False
+    gradient_checkpointing: bool = False
 
 
 def _to_2tuple(value: int | tuple[int, int], name: str) -> tuple[int, int]:
@@ -701,11 +702,13 @@ class DualPathStage(nn.Module):
                  dense_inc: int,
                  groups: int,
                  factory: Factory,
+                 gradient_checkpointing: bool = False,
                  expansion_ratio: int = 4):
         super().__init__()
 
         initial_dense = in_channels - res_channels
         assert initial_dense >= 0, "res_channels cannot be greater than in_channels."
+        self.gradient_checkpointing = bool(gradient_checkpointing)
 
         current_channels = in_channels
 
@@ -732,7 +735,7 @@ class DualPathStage(nn.Module):
                 x_in = block(x_in, sigma_emb_in)
             return x_in
 
-        if self.training:
+        if self.training and self.gradient_checkpointing:
             return checkpoint(main_path, x, sigma_emb, use_reentrant=False)
         else:
             return main_path(x, sigma_emb)
@@ -872,6 +875,7 @@ class AttentiveDualPathStage(nn.Module):
                  groups: int,
                  factory: Factory,
                  attn_heads: int | None = None,
+                 gradient_checkpointing: bool = False,
                  expansion_ratio: int = 4):
         super().__init__()
         self.stage = DualPathStage(
@@ -881,6 +885,7 @@ class AttentiveDualPathStage(nn.Module):
             dense_inc=dense_inc,
             groups=groups,
             factory=factory,
+            gradient_checkpointing=gradient_checkpointing,
             expansion_ratio=expansion_ratio
         )
         self.out_channels = self.stage.out_channels
@@ -978,8 +983,10 @@ class BottleneckTransformerStage(nn.Module):
                  num_layers: int,
                  num_heads: int,
                  factory: Factory,
+                 gradient_checkpointing: bool = False,
                  ffn_mult: float = 4.0, ):
         super().__init__()
+        self.gradient_checkpointing = bool(gradient_checkpointing)
 
         self.proj_in = factory.get_condconv(
             in_channels=in_channels,
@@ -1045,7 +1052,7 @@ class BottleneckTransformerStage(nn.Module):
 
             return out
 
-        if self.training:
+        if self.training and self.gradient_checkpointing:
             return checkpoint(main_path, x, sigma_emb, use_reentrant=False)
         else:
             return main_path(x, sigma_emb)
@@ -1144,7 +1151,8 @@ class DiffusionTransUNet(nn.Module):
                 dense_inc=c.dense_inc,
                 groups=c.groups,
                 factory=factory,
-                attn_heads=attn_heads
+                attn_heads=attn_heads,
+                gradient_checkpointing=c.gradient_checkpointing
             )
             self.encoder_stages.append(stage)
             current_channels = stage.out_channels
@@ -1162,7 +1170,8 @@ class DiffusionTransUNet(nn.Module):
             inner_channels=c.bottleneck_inner_channels,
             num_layers=c.bottleneck_layers,
             num_heads=c.bottleneck_heads,
-            factory=factory
+            factory=factory,
+            gradient_checkpointing=c.gradient_checkpointing
         )
 
         self.upsamples = nn.ModuleList()
@@ -1188,7 +1197,8 @@ class DiffusionTransUNet(nn.Module):
                 dense_inc=c.dense_inc,
                 groups=c.groups,
                 factory=factory,
-                attn_heads=attn_heads
+                attn_heads=attn_heads,
+                gradient_checkpointing=c.gradient_checkpointing
             )
             self.decoder_stages.append(stage)
             current_channels = stage.out_channels

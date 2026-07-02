@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import math
 import random
+import time
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -65,6 +66,8 @@ class TrainConfig:
     torch_compile: bool = True
     compile_mode: str | None = "default"
     compile_disable_on_windows: bool = True
+    compile_suppress_errors: bool = False
+    gradient_checkpointing: bool = False
     use_ortho_auxiliary_loss: bool = True
     use_router_auxiliary_loss: bool = False
 
@@ -87,6 +90,7 @@ class TrainConfig:
     seed: int = 42
     sample_seed: int = 12_345
     device: str = "auto"
+    profile_timing: bool = False
 
     @property
     def effective_batch_size(self) -> int:
@@ -229,6 +233,7 @@ def create_model(config: TrainConfig) -> DiffusionTransUNet:
         router_balance_weight=config.router_balance_weight,
         router_entropy_weight=config.router_entropy_weight,
         collect_router_auxiliary_loss=config.use_router_auxiliary_loss,
+        gradient_checkpointing=config.gradient_checkpointing,
     )
     return DiffusionTransUNet(config=model_config)
 
@@ -280,6 +285,7 @@ def create_edm_config(config: TrainConfig) -> EDMConfig:
             enabled=config.torch_compile,
             mode=config.compile_mode,
             disable_on_windows=config.compile_disable_on_windows,
+            suppress_errors=config.compile_suppress_errors,
         ),
     )
 
@@ -311,6 +317,11 @@ def move_optimizer_state_to_device(optimizer: torch.optim.Optimizer, device: tor
         for key, value in list(state.items()):
             if torch.is_tensor(value):
                 state[key] = value.to(device=device)
+
+
+def synchronize_if_cuda(device: torch.device) -> None:
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
 
 
 def sync_optimizer_lrs_from_scheduler(optimizer: torch.optim.Optimizer, scheduler: LambdaLR) -> None:
@@ -456,8 +467,25 @@ def train(config: TrainConfig) -> EDMTrainer:
         f"batch={config.batch_size}, grad_accum={config.gradient_accumulation_steps}, "
         f"effective_batch={config.effective_batch_size}, total_steps={config.total_steps}"
     )
+    if device.type == "cuda":
+        props = torch.cuda.get_device_properties(device)
+        print(
+            "CUDA device: "
+            f"{props.name}, capability={props.major}.{props.minor}, "
+            f"memory={props.total_memory / 1024 ** 3:.2f} GiB"
+        )
+    print(
+        "Runtime flags: "
+        f"torch_compile={config.torch_compile}, compile_mode={config.compile_mode}, "
+        f"compile_suppress_errors={config.compile_suppress_errors}, "
+        f"gradient_checkpointing={config.gradient_checkpointing}, "
+        f"channels_last={config.channels_last}, allow_tf32={config.allow_tf32}, "
+        f"profile_timing={config.profile_timing}"
+    )
     if not trainer.torch_compile_enabled and trainer.torch_compile_skip_reason:
         print(f"torch.compile skipped: {trainer.torch_compile_skip_reason}")
+    elif trainer.torch_compile_enabled:
+        print("torch.compile enabled for training denoiser")
 
     if trainer.global_step == 0 and config.sample_at_step_zero:
         path = sample_and_save(trainer, config, 0, samples_dir)
@@ -476,8 +504,21 @@ def train(config: TrainConfig) -> EDMTrainer:
     )
     try:
         while trainer.global_step < config.total_steps:
+            if config.profile_timing:
+                synchronize_if_cuda(device)
+                data_start = time.perf_counter()
             batch = next(data_iter)
+            if config.profile_timing:
+                data_time_s = time.perf_counter() - data_start
+                synchronize_if_cuda(device)
+                train_start = time.perf_counter()
             logs = trainer.train_batch(batch, generator=train_generator)
+            if config.profile_timing:
+                synchronize_if_cuda(device)
+                train_time_s = time.perf_counter() - train_start
+                logs["data_time_s"] = data_time_s
+                logs["train_time_s"] = train_time_s
+                logs["images_per_s"] = config.batch_size / max(train_time_s, 1.0e-12)
             metrics.update(logs)
 
             if not logs.get("optimizer_stepped", False):
@@ -487,11 +528,15 @@ def train(config: TrainConfig) -> EDMTrainer:
             step = trainer.global_step
             current_lr = scheduler.get_last_lr()[0]
             progress.update(1)
-            progress.set_postfix(
-                loss=f"{float(logs['loss']):.4f}",
-                lr=f"{current_lr:.2e}",
-                sigma=f"{float(logs['sigma_mean']):.2f}",
-            )
+            postfix = {
+                "loss": f"{float(logs['loss']):.4f}",
+                "lr": f"{current_lr:.2e}",
+                "sigma": f"{float(logs['sigma_mean']):.2f}",
+            }
+            if config.profile_timing:
+                postfix["train_s"] = f"{float(logs['train_time_s']):.3f}"
+                postfix["img_s"] = f"{float(logs['images_per_s']):.1f}"
+            progress.set_postfix(postfix)
 
             if step % config.log_every == 0:
                 record: dict[str, Any] = {
