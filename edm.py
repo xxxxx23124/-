@@ -185,6 +185,20 @@ def _set_tf32_enabled(enabled: bool) -> None:
         torch.backends.cudnn.allow_tf32 = enabled
 
 
+def _to_channels_last_4d(module: nn.Module) -> None:
+    """Convert only rank-4 tensors; PyTorch rejects channels_last for Linear/scale params."""
+    with torch.no_grad():
+        for tensor in module.parameters():
+            if tensor.ndim == 4:
+                tensor.data = tensor.data.contiguous(memory_format=torch.channels_last)
+            if tensor.grad is not None and tensor.grad.ndim == 4:
+                tensor.grad.data = tensor.grad.data.contiguous(memory_format=torch.channels_last)
+
+        for tensor in module.buffers():
+            if tensor.ndim == 4:
+                tensor.data = tensor.data.contiguous(memory_format=torch.channels_last)
+
+
 def _module_device(model: nn.Module) -> torch.device:
     raw = _raw_model(model)
     try:
@@ -219,9 +233,9 @@ def compile_model_for_edm(model: nn.Module,
 
     if config.suppress_errors:
         try:
-            import torch._dynamo
+            torch_dynamo = __import__("torch._dynamo", fromlist=["config"])
 
-            torch._dynamo.config.suppress_errors = True
+            torch_dynamo.config.suppress_errors = True
         except Exception:
             pass
 
@@ -446,7 +460,7 @@ class EDMTrainer:
 
         self.model.to(self.device)
         if self.config.channels_last:
-            self.model.to(memory_format=torch.channels_last)
+            _to_channels_last_4d(self.model)
         _set_tf32_enabled(self.config.allow_tf32)
 
         set_router_auxiliary_loss_enabled(self.model, self.config.use_router_auxiliary_loss)
