@@ -53,6 +53,40 @@ trainer.set_router_auxiliary_loss_enabled(True)
 
 `use_auxiliary_loss` 仍保留为向后兼容别名，但新代码建议使用 `use_ortho_auxiliary_loss`，日志键也会输出为 `ortho_auxiliary_loss`。
 
+## 推荐训练入口
+
+`train.py` 和 `main.py` 是面向实际实验的外层入口；`edm.py` 仍作为底层训练/采样库保留。新训练循环不调用 `train_epoch()`，而是围绕 `EDMTrainer.train_batch()` 按 optimizer step 编排，因此可以精确控制采样、保存和恢复训练：
+
+- step 0 默认采样一次，方便观察随机初始化输出。
+- 每 `--sample-every` 个 optimizer step 保存一次采样图，默认 1000。
+- 每 `--save-every` 个 optimizer step 保存一次 checkpoint，默认 4000。
+- `--resume` 完整恢复 model、optimizer、EMA、scheduler 和 step。
+- `--init-from` 只加载模型权重，适合微调或重新开始优化器状态。
+
+默认配置针对 30 万张 512x512 分形叶子图、训练时缩放到 128x128：
+
+```bash
+python main.py --data-root generated_fractals/images --output-dir runs/fractal_edm_128
+```
+
+关键默认值：
+
+- `--batch-size 16 --grad-accum 8`，有效 batch size 为 128。
+- AdamW：`lr=1e-4`、`betas=(0.9, 0.95)`、`weight_decay=1e-4`、`foreach=False`，尽量避免 foreach 额外占显存。
+- scheduler：2000 step warmup + cosine decay，最低学习率为初始学习率的 0.1。
+- EMA：`--ema-decay 0.999`，默认采样使用 EMA 权重。
+- 默认开启 `channels_last`、TF32、Docker/Linux CUDA 下的 `torch.compile`；Windows 主机默认跳过 compile。
+- 默认开启 orthogonal auxiliary loss，关闭更占显存的 router auxiliary loss。
+
+如果显存足够，可以提高单次 batch，保持 `--grad-accum 8`：
+
+```bash
+python main.py --batch-size 24 --grad-accum 8
+python main.py --batch-size 28 --grad-accum 8
+```
+
+如果 OOM，优先降低 `--batch-size`，不要优先降低 `--grad-accum`，这样有效 batch 仍可保持在 128-256 附近。训练 sigma 由 `edm_loss()` 对每张图独立采样；不建议让一个 effective batch 内所有样本共用同一个 sigma，独立 sigma 通常梯度方差更低、覆盖噪声等级更充分。
+
 ## torch.compile
 
 `EDMConfig.torch_compile` 接受 `TorchCompileConfig` 或等价 dict。默认配置如下：
@@ -90,6 +124,44 @@ docker compose run --rm diffusion-toybox
 
 ```bash
 docker compose run --rm diffusion-toybox bash
+```
+
+最简单的流程是把数据集放在项目目录下的 `generated_fractals/images`，因为 `docker-compose.yml` 已经把当前项目挂载到容器的 `/workspace/DiffusionToybox`。如果还没有生成数据，可以先在 Docker 里生成：
+
+```bash
+docker compose run --rm diffusion-toybox python fractal_generator.py --count 300000 --size 512 --out generated_fractals --workers 8
+```
+
+启动训练：
+
+```bash
+docker compose run --rm diffusion-toybox python main.py --data-root generated_fractals/images --output-dir runs/fractal_edm_128 --batch-size 16 --grad-accum 8 --total-steps 200000
+```
+
+训练输出会写到 `runs/fractal_edm_128`：
+
+- `samples/`：step 0 和周期采样图。
+- `checkpoints/latest.pt`：最近一次 checkpoint。
+- `checkpoints/checkpoint_step_XXXXXXXX.pt`：按 step 保存的 checkpoint。
+- `metrics.jsonl`：训练日志，JSON Lines 格式。
+- `config.json`：本次训练配置。
+
+恢复训练：
+
+```bash
+docker compose run --rm diffusion-toybox python main.py --data-root generated_fractals/images --output-dir runs/fractal_edm_128 --resume runs/fractal_edm_128/checkpoints/latest.pt
+```
+
+只加载已有模型权重、但优化器和 EMA 从头开始：
+
+```bash
+docker compose run --rm diffusion-toybox python main.py --data-root generated_fractals/images --output-dir runs/fractal_finetune --init-from runs/fractal_edm_128/checkpoints/latest.pt
+```
+
+如果数据集放在项目目录外，可以额外挂载目录。Windows PowerShell 示例：
+
+```powershell
+docker compose run --rm -v "D:\fractal_data:/data" diffusion-toybox python main.py --data-root /data/images --output-dir runs/fractal_edm_128
 ```
 
 如果想切换 PyTorch CUDA wheel 或预发布包，可以覆盖 build args：
