@@ -51,7 +51,7 @@ def _default_square_image_size(config: TransUNetConfig) -> int:
 
 @dataclass
 class TrainConfig:
-    data_root: str | None = "generated_fractals/images"
+    data_root: str | None = "generated_fractals/fractals.h5"
     output_dir: str = "runs/fractal_edm_128"
     resume: str | None = None
     init_from: str | None = None

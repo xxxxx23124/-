@@ -22,6 +22,12 @@ Array = np.ndarray
 
 IMAGE_NAME_RE = re.compile(r"^fractal_(\d+)\.png$")
 FAMILY = "ifs_leaf"
+HDF5_IMAGE_DATASET = "images"
+HDF5_METADATA_DATASET = "metadata_json"
+HDF5_INDICES_DATASET = "indices"
+HDF5_SEEDS_DATASET = "seeds"
+HDF5_FUNCTION_IDS_DATASET = "function_ids"
+LANCZOS_RESAMPLE = Image.Resampling.LANCZOS if hasattr(Image, "Resampling") else Image.LANCZOS
 
 LEAF_STYLES = {
     "classic_fern": {
@@ -258,6 +264,8 @@ class RenderTask:
     function_id: int
     seed: int
     size: int
+    supersample: int
+    quality_retries: int
     params: Dict[str, object]
 
 
@@ -299,25 +307,82 @@ def _max_existing_function_id(metadata_path: Path) -> int:
     return max_function_id
 
 
+def _import_h5py():
+    try:
+        import h5py
+    except ImportError as exc:
+        raise RuntimeError("HDF5 output requires h5py. Install requirements.txt or rebuild the Docker image.") from exc
+    return h5py
+
+
+def _wants_png(output_format: str) -> bool:
+    return output_format in {"png", "both"}
+
+
+def _wants_hdf5(output_format: str) -> bool:
+    return output_format in {"hdf5", "both"}
+
+
+def _max_existing_hdf5_index(hdf5_path: Path) -> int:
+    if not hdf5_path.exists():
+        return -1
+
+    h5py = _import_h5py()
+    with h5py.File(hdf5_path, "r") as hdf5_file:
+        if HDF5_INDICES_DATASET in hdf5_file and hdf5_file[HDF5_INDICES_DATASET].shape[0] > 0:
+            return int(np.max(hdf5_file[HDF5_INDICES_DATASET][...]))
+        if HDF5_IMAGE_DATASET in hdf5_file:
+            return int(hdf5_file[HDF5_IMAGE_DATASET].shape[0] - 1)
+    return -1
+
+
+def _max_existing_hdf5_function_id(hdf5_path: Path) -> int:
+    if not hdf5_path.exists():
+        return -1
+
+    h5py = _import_h5py()
+    with h5py.File(hdf5_path, "r") as hdf5_file:
+        if HDF5_FUNCTION_IDS_DATASET in hdf5_file and hdf5_file[HDF5_FUNCTION_IDS_DATASET].shape[0] > 0:
+            return int(np.max(hdf5_file[HDF5_FUNCTION_IDS_DATASET][...]))
+    return -1
+
+
 def _expand_output_path(path: Path) -> Path:
     return Path(os.path.expandvars(os.path.expanduser(str(path)))).resolve()
 
 
-def prepare_output(args: argparse.Namespace) -> Tuple[Path, Path, int, int]:
+def prepare_output(args: argparse.Namespace) -> Tuple[Path, Path, Path, int, int]:
     output_root = _expand_output_path(args.out)
     image_dir = output_root / "images"
     metadata_path = output_root / "metadata.jsonl"
+    hdf5_path = output_root / args.hdf5_name
 
     if args.overwrite:
-        for path in image_dir.glob("fractal_*.png"):
-            path.unlink()
-        if metadata_path.exists():
+        if _wants_png(args.format):
+            for path in image_dir.glob("fractal_*.png"):
+                path.unlink()
+        if _wants_hdf5(args.format) and hdf5_path.exists():
+            hdf5_path.unlink()
+        if args.metadata and metadata_path.exists():
             metadata_path.unlink()
 
-    image_dir.mkdir(parents=True, exist_ok=True)
-    start_index = _max_existing_image_index(image_dir) + 1
-    start_function_id = _max_existing_function_id(metadata_path) + 1 if args.metadata else 0
-    return image_dir, metadata_path, start_index, start_function_id
+    output_root.mkdir(parents=True, exist_ok=True)
+    if _wants_png(args.format):
+        image_dir.mkdir(parents=True, exist_ok=True)
+
+    existing_indices = []
+    existing_function_ids = []
+    if _wants_png(args.format):
+        existing_indices.append(_max_existing_image_index(image_dir))
+    if _wants_hdf5(args.format):
+        existing_indices.append(_max_existing_hdf5_index(hdf5_path))
+        existing_function_ids.append(_max_existing_hdf5_function_id(hdf5_path))
+    if args.metadata:
+        existing_function_ids.append(_max_existing_function_id(metadata_path))
+
+    start_index = max(existing_indices or [-1]) + 1
+    start_function_id = max(existing_function_ids or [-1]) + 1
+    return image_dir, metadata_path, hdf5_path, start_index, start_function_id
 
 
 def validate_args(args: argparse.Namespace) -> None:
@@ -325,10 +390,16 @@ def validate_args(args: argparse.Namespace) -> None:
         raise ValueError("--count must be positive")
     if args.size <= 0:
         raise ValueError("--size must be positive")
+    if args.supersample <= 0:
+        raise ValueError("--supersample must be positive")
+    if args.quality_retries < 0:
+        raise ValueError("--quality-retries must be non-negative")
     if args.samples_per_function <= 0:
         raise ValueError("--samples-per-function must be positive")
     if args.workers <= 0:
         raise ValueError("--workers must be positive")
+    if args.hdf5_compression_level is not None and not (0 <= args.hdf5_compression_level <= 9):
+        raise ValueError("--hdf5-compression-level must be in [0, 9]")
     if not args.leaf_styles:
         raise ValueError("--leaf-styles must include at least one style")
     unknown_styles = sorted(set(args.leaf_styles) - set(LEAF_STYLES))
@@ -343,10 +414,16 @@ def warn_if_slow_path() -> None:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Generate leaf-like IFS fractal PNG images for DDPM training."
+        description="Generate leaf-like IFS fractal images for DDPM training."
     )
     parser.add_argument("--count", type=int, default=16, help="Number of images to generate.")
-    parser.add_argument("--size", type=int, default=512, help="Square image size in pixels.")
+    parser.add_argument("--size", type=int, default=128, help="Saved square image size in pixels.")
+    parser.add_argument(
+        "--supersample",
+        type=int,
+        default=2,
+        help="Render internally at size * supersample, then Lanczos downsample for cleaner 128px images.",
+    )
     parser.add_argument(
         "--out",
         type=Path,
@@ -374,10 +451,39 @@ def parse_args() -> argparse.Namespace:
         help="Parallel worker processes. Use 1 for easiest debugging.",
     )
     parser.add_argument(
+        "--format",
+        choices=("hdf5", "png", "both"),
+        default="hdf5",
+        help="Output format. HDF5 is append-friendly; PNG keeps the legacy image folder.",
+    )
+    parser.add_argument(
+        "--hdf5-name",
+        default="fractals.h5",
+        help="HDF5 filename under --out when --format includes hdf5.",
+    )
+    parser.add_argument(
+        "--hdf5-compression",
+        choices=("gzip", "lzf", "none"),
+        default="gzip",
+        help="Lossless HDF5 compression for image chunks.",
+    )
+    parser.add_argument(
+        "--hdf5-compression-level",
+        type=int,
+        default=4,
+        help="gzip compression level for HDF5 images; ignored for lzf/none.",
+    )
+    parser.add_argument(
+        "--quality-retries",
+        type=int,
+        default=3,
+        help="Retry random viewports that are too empty or too heavily clipped.",
+    )
+    parser.add_argument(
         "--metadata",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Write metadata.jsonl next to the image folder.",
+        help="Write metadata.jsonl next to the generated dataset.",
     )
     parser.add_argument(
         "--overwrite",
@@ -412,6 +518,8 @@ def make_tasks(
                     function_id=start_function_id + function_id,
                     seed=int(rng.integers(0, 2**31 - 1)),
                     size=args.size,
+                    supersample=args.supersample,
+                    quality_retries=args.quality_retries,
                     params=params,
                 )
             )
@@ -463,9 +571,9 @@ def limit_affine_contraction(affines: Array, max_radius: float = 0.98) -> Array:
     affines = affines.copy()
     for index in range(affines.shape[0]):
         matrix = affines[index, :4].reshape((2, 2))
-        radius = float(np.max(np.abs(np.linalg.eigvals(matrix))))
-        if radius > max_radius:
-            affines[index, :4] *= max_radius / radius
+        max_scale = float(np.linalg.svd(matrix, compute_uv=False)[0])
+        if max_scale > max_radius:
+            affines[index, :4] *= max_radius / max_scale
     return affines
 
 
@@ -538,19 +646,43 @@ def random_leaf_viewport(rng: np.random.Generator) -> Dict[str, float]:
 
 def render_task(task: RenderTask) -> Tuple[int, Array, Dict[str, object]]:
     rng = np.random.default_rng(task.seed)
-    viewport = random_leaf_viewport(rng)
-    features = render_ifs_leaf(task.size, task.params, viewport, task.seed)
-    image = colorize_leaf(features, dict(task.params["palette"]), rng)
+    render_size = task.size * task.supersample
+    best_features = None
+    best_viewport = None
+    best_quality = None
+
+    for attempt in range(task.quality_retries + 1):
+        viewport = random_leaf_viewport(rng)
+        features = render_ifs_leaf(render_size, task.params, viewport, task.seed + attempt)
+        quality = score_render_quality(features["density"])
+        if best_quality is None or quality["score"] > best_quality["score"]:
+            best_features = features
+            best_viewport = viewport
+            best_quality = quality
+        if quality["accepted"]:
+            break
+
+    if best_features is None or best_viewport is None or best_quality is None:
+        raise RuntimeError("Failed to render fractal features.")
+
+    image = colorize_leaf(best_features, dict(task.params["palette"]), rng)
+    if task.supersample > 1:
+        image = downsample_image(image, task.size)
     metadata = {
         "index": task.index,
         "filename": f"fractal_{task.index:06d}.png",
+        "hdf5_dataset": HDF5_IMAGE_DATASET,
         "seed": task.seed,
         "function_id": task.function_id,
         "family": FAMILY,
+        "size": task.size,
+        "render_size": render_size,
+        "supersample": task.supersample,
         "leaf_style": task.params["leaf_style"],
         "leaf_category": task.params["leaf_category"],
         "palette": task.params["palette"],
-        "viewport": viewport,
+        "viewport": best_viewport,
+        "quality": best_quality,
         "params": {key: value for key, value in task.params.items() if key != "palette"},
     }
     return task.index, image, metadata
@@ -599,6 +731,41 @@ def render_ifs_leaf(
     angle = np.where(hist > 0, np.arctan2(angle_sin, angle_cos), 0.0)
     detail = normalize01(edge_detail(value) + value * 0.36)
     return {"value": value, "density": density, "angle": angle, "detail": detail}
+
+
+def score_render_quality(density: Array) -> Dict[str, object]:
+    mask = density > 0.035
+    coverage = float(mask.mean())
+    if not np.any(mask):
+        return {"accepted": False, "score": 0.0, "coverage": coverage, "edge_touch": 1.0}
+
+    ys, xs = np.nonzero(mask)
+    height, width = density.shape
+    margins = np.asarray(
+        [xs.min() / width, (width - 1 - xs.max()) / width, ys.min() / height, (height - 1 - ys.max()) / height],
+        dtype=np.float64,
+    )
+    edge_touch = float(np.mean(margins < 0.025))
+    spread_x = float((xs.max() - xs.min() + 1) / width)
+    spread_y = float((ys.max() - ys.min() + 1) / height)
+    spread = min(spread_x, spread_y)
+    score = coverage * 3.0 + min(spread, 1.0) - edge_touch * 0.45
+    accepted = coverage >= 0.018 and spread >= 0.28 and edge_touch <= 0.5
+    return {
+        "accepted": bool(accepted),
+        "score": float(score),
+        "coverage": coverage,
+        "edge_touch": edge_touch,
+        "spread_x": spread_x,
+        "spread_y": spread_y,
+    }
+
+
+def downsample_image(image: Array, size: int) -> Array:
+    if image.shape[0] == size and image.shape[1] == size:
+        return image
+    pil_image = Image.fromarray(image)
+    return np.asarray(pil_image.resize((size, size), resample=LANCZOS_RESAMPLE), dtype=np.uint8)
 
 
 if njit is not None:
@@ -651,6 +818,8 @@ if njit is not None:
             state, r = _lcg_next(state)
             k = _choose(cumulative, r)
             a, b, c, d, e, f = affines[k]
+            prev_x = x
+            prev_y = y
             xn = a * x + b * y + e
             yn = c * x + d * y + f
             x = xn
@@ -662,11 +831,15 @@ if njit is not None:
                 dy = (wy - center_y) / scale
                 vx = dx * cos_t + dy * sin_t
                 vy = -dx * sin_t + dy * cos_t
-                px = int((vx + 1.0) * 0.5 * (size - 1))
-                py = int((1.0 - vy) * 0.5 * (size - 1))
+                px = int(math.floor((vx + 1.0) * 0.5 * size))
+                py = int(math.floor((1.0 - vy) * 0.5 * size))
                 if 0 <= px < size and 0 <= py < size:
                     hist[py, px] += 1.0
-                    theta = math.atan2(vy, vx + 1e-12)
+                    step_wx = (x - prev_x) / half_x
+                    step_wy = (y - prev_y) / half_y
+                    dir_x = step_wx * cos_t + step_wy * sin_t
+                    dir_y = -step_wx * sin_t + step_wy * cos_t
+                    theta = math.atan2(dir_y, dir_x + 1e-12)
                     angle_sin[py, px] += math.sin(theta)
                     angle_cos[py, px] += math.cos(theta)
         return hist, angle_sin, angle_cos
@@ -705,6 +878,7 @@ else:
             k = int(np.searchsorted(cumulative, rng.random()))
             k = min(k, cumulative.shape[0] - 1)
             a, b, c, d, e, f = affines[k]
+            prev_x, prev_y = x, y
             x, y = a * x + b * y + e, c * x + d * y + f
             if i >= burn_in:
                 wx = (x - mid_x) / half_x
@@ -713,11 +887,15 @@ else:
                 dy = (wy - center_y) / scale
                 vx = dx * cos_t + dy * sin_t
                 vy = -dx * sin_t + dy * cos_t
-                px = int((vx + 1.0) * 0.5 * (size - 1))
-                py = int((1.0 - vy) * 0.5 * (size - 1))
+                px = int(math.floor((vx + 1.0) * 0.5 * size))
+                py = int(math.floor((1.0 - vy) * 0.5 * size))
                 if 0 <= px < size and 0 <= py < size:
                     hist[py, px] += 1.0
-                    theta = math.atan2(vy, vx + 1e-12)
+                    step_wx = (x - prev_x) / half_x
+                    step_wy = (y - prev_y) / half_y
+                    dir_x = step_wx * cos_t + step_wy * sin_t
+                    dir_y = -step_wx * sin_t + step_wy * cos_t
+                    theta = math.atan2(dir_y, dir_x + 1e-12)
                     angle_sin[py, px] += math.sin(theta)
                     angle_cos[py, px] += math.cos(theta)
         return hist, angle_sin, angle_cos
@@ -725,8 +903,13 @@ else:
 
 def normalize01(values: Array) -> Array:
     values = np.nan_to_num(values.astype(np.float64), nan=0.0, posinf=0.0, neginf=0.0)
-    lo = np.percentile(values, 1.0)
-    hi = np.percentile(values, 99.4)
+    finite_nonzero = values[np.isfinite(values) & (values > 0.0)]
+    if finite_nonzero.size > 0:
+        lo = 0.0
+        hi = np.percentile(finite_nonzero, 99.4)
+    else:
+        lo = np.percentile(values, 1.0)
+        hi = np.percentile(values, 99.4)
     if hi <= lo + 1e-12:
         return np.zeros_like(values, dtype=np.float64)
     return np.clip((values - lo) / (hi - lo), 0.0, 1.0)
@@ -811,8 +994,86 @@ def subtle_vignette(rgb: Array) -> Array:
     return rgb * vignette[..., None]
 
 
-def save_result(result: Tuple[int, Array, Dict[str, object]], image_dir: Path) -> Dict[str, object]:
+def _hdf5_image_compression_kwargs(args: argparse.Namespace) -> Dict[str, object]:
+    if args.hdf5_compression == "none":
+        return {}
+    if args.hdf5_compression == "lzf":
+        return {"compression": "lzf", "shuffle": True}
+    return {"compression": "gzip", "compression_opts": args.hdf5_compression_level, "shuffle": True}
+
+
+def open_hdf5_output(hdf5_path: Path, args: argparse.Namespace):
+    h5py = _import_h5py()
+    hdf5_file = h5py.File(hdf5_path, "a")
+    image_shape = (args.size, args.size, 3)
+    image_chunk_count = max(1, min(64, 1_048_576 // max(1, args.size * args.size * 3)))
+
+    if HDF5_IMAGE_DATASET in hdf5_file:
+        images = hdf5_file[HDF5_IMAGE_DATASET]
+        if tuple(images.shape[1:]) != image_shape:
+            hdf5_file.close()
+            raise ValueError(f"Existing HDF5 images have shape {images.shape[1:]}, expected {image_shape}.")
+    else:
+        hdf5_file.create_dataset(
+            HDF5_IMAGE_DATASET,
+            shape=(0, *image_shape),
+            maxshape=(None, *image_shape),
+            chunks=(image_chunk_count, *image_shape),
+            dtype=np.uint8,
+            **_hdf5_image_compression_kwargs(args),
+        )
+
+    image_count = hdf5_file[HDF5_IMAGE_DATASET].shape[0]
+    string_dtype = h5py.string_dtype(encoding="utf-8")
+    _ensure_hdf5_1d_dataset(hdf5_file, HDF5_METADATA_DATASET, image_count, string_dtype)
+    _ensure_hdf5_1d_dataset(hdf5_file, HDF5_INDICES_DATASET, image_count, np.int64)
+    _ensure_hdf5_1d_dataset(hdf5_file, HDF5_SEEDS_DATASET, image_count, np.int64)
+    _ensure_hdf5_1d_dataset(hdf5_file, HDF5_FUNCTION_IDS_DATASET, image_count, np.int64)
+
+    hdf5_file.attrs["family"] = FAMILY
+    hdf5_file.attrs["image_size"] = args.size
+    hdf5_file.attrs["channels"] = 3
+    hdf5_file.attrs["dtype"] = "uint8"
+    hdf5_file.attrs["color_space"] = "RGB"
+    hdf5_file.attrs["format_version"] = 1
+    return hdf5_file
+
+
+def _ensure_hdf5_1d_dataset(hdf5_file, name: str, expected_len: int, dtype: object):
+    if name not in hdf5_file:
+        return hdf5_file.create_dataset(name, shape=(expected_len,), maxshape=(None,), chunks=True, dtype=dtype)
+
+    dataset = hdf5_file[name]
+    if dataset.shape[0] > expected_len:
+        raise ValueError(f"HDF5 dataset {name!r} is longer than images: {dataset.shape[0]} > {expected_len}.")
+    if dataset.shape[0] < expected_len:
+        dataset.resize((expected_len,))
+    return dataset
+
+
+def append_hdf5_result(hdf5_file, result: Tuple[int, Array, Dict[str, object]]) -> Dict[str, object]:
     _, image, metadata = result
+    metadata = dict(metadata)
+    images = hdf5_file[HDF5_IMAGE_DATASET]
+    row = images.shape[0]
+    images.resize((row + 1, *images.shape[1:]))
+    images[row] = image
+
+    metadata["hdf5_row"] = int(row)
+    metadata_json = json.dumps(metadata, ensure_ascii=False, default=_json_default)
+    for name, value in (
+        (HDF5_METADATA_DATASET, metadata_json),
+        (HDF5_INDICES_DATASET, int(metadata["index"])),
+        (HDF5_SEEDS_DATASET, int(metadata["seed"])),
+        (HDF5_FUNCTION_IDS_DATASET, int(metadata["function_id"])),
+    ):
+        dataset = hdf5_file[name]
+        dataset.resize((row + 1,))
+        dataset[row] = value
+    return metadata
+
+
+def save_png_result(image: Array, metadata: Dict[str, object], image_dir: Path) -> Dict[str, object]:
     path = image_dir / metadata["filename"]
     Image.fromarray(image).save(path, format="PNG", optimize=True)
     return metadata
@@ -832,22 +1093,34 @@ def main() -> None:
     validate_args(args)
     warn_if_slow_path()
 
-    image_dir, metadata_path, start_index, start_function_id = prepare_output(args)
+    image_dir, metadata_path, hdf5_path, start_index, start_function_id = prepare_output(args)
     tasks = make_tasks(args, start_index=start_index, start_function_id=start_function_id)
 
+    hdf5_file = open_hdf5_output(hdf5_path, args) if _wants_hdf5(args.format) else None
     metadata_file = metadata_path.open("a", encoding="utf-8") if args.metadata else None
     try:
         progress = tqdm(iter_results(tasks, args.workers), total=len(tasks), desc="Generating leaf fractals")
         for result in progress:
-            metadata = save_result(result, image_dir)
+            _, image, result_metadata = result
+            metadata = result_metadata
+            if hdf5_file is not None:
+                metadata = append_hdf5_result(hdf5_file, result)
+                hdf5_file.flush()
+            if _wants_png(args.format):
+                save_png_result(image, metadata, image_dir)
             if metadata_file is not None:
                 metadata_file.write(json.dumps(metadata, ensure_ascii=False, default=_json_default) + "\n")
                 metadata_file.flush()
     finally:
         if metadata_file is not None:
             metadata_file.close()
+        if hdf5_file is not None:
+            hdf5_file.close()
 
-    print(f"Generated {len(tasks)} leaf images in: {image_dir}")
+    if _wants_hdf5(args.format):
+        print(f"Generated/appended {len(tasks)} leaf images in HDF5: {hdf5_path}")
+    if _wants_png(args.format):
+        print(f"Generated {len(tasks)} leaf PNG images in: {image_dir}")
     if args.metadata:
         print(f"Metadata appended to: {metadata_path}")
 

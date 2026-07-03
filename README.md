@@ -2,8 +2,8 @@
 
 DiffusionToybox 是一个面向分形叶子图像的扩散模型训练玩具箱，继承自 <https://github.com/xxxxx23124/collect.git> 里的 `experiment/DDPM` 实践。项目里包含：
 
-- `fractal_generator.py`：生成叶子/蕨类风格的分形图片。
-- `fractal_dataset.py`：读取图片、缩放到训练分辨率，并归一化到 `[-1, 1]`。
+- `fractal_generator.py`：生成叶子/蕨类风格的分形图片，默认保存为可追加的 HDF5。
+- `fractal_dataset.py`：读取 HDF5 或图片目录、缩放到训练分辨率，并归一化到 `[-1, 1]`。
 - `model.py`：定义用于去噪的 `DiffusionTransUNet`。
 - `edm.py`：实现 EDM 训练损失、采样器、EMA、`torch.compile` 封装和 checkpoint 保存/恢复。
 - `main.py` / `train.py`：推荐使用的训练入口。
@@ -18,9 +18,9 @@ DiffusionToybox 是一个面向分形叶子图像的扩散模型训练玩具箱�
 ```bash
 docker compose build
 docker compose run --rm diffusion-toybox
-docker compose run --rm diffusion-toybox python fractal_generator.py --count 300000 --size 512 --out generated_fractals --workers 8
+docker compose run --rm diffusion-toybox python fractal_generator.py --count 300000 --size 128 --out generated_fractals --workers 8
 docker compose run --rm diffusion-toybox python main.py \
-  --data-root generated_fractals/images \
+  --data-root generated_fractals/fractals.h5 \
   --output-dir runs/fractal_edm_128 \
   --batch-size 10 \
   --grad-accum 14 \
@@ -62,7 +62,7 @@ docker run --rm --gpus all nvidia/cuda:12.6.3-cudnn-runtime-ubuntu24.04 nvidia-s
 docker compose build
 ```
 
-这一步会下载 CUDA/cuDNN 基础镜像、创建 Python 3.12 虚拟环境，并安装 CUDA 版 PyTorch、torchvision、numba、pillow、tqdm 等依赖。第一次会比较慢，之后 Docker 会复用缓存。
+这一步会下载 CUDA/cuDNN 基础镜像、创建 Python 3.12 虚拟环境，并安装 CUDA 版 PyTorch、torchvision、numba、pillow、tqdm、h5py 等依赖。第一次会比较慢，之后 Docker 会复用缓存。
 
 ### 3. 验证 CUDA 和 torch.compile
 
@@ -75,6 +75,7 @@ docker compose run --rm diffusion-toybox
 - `cuda_available=True`：容器拿到了 GPU。
 - `gpu_name=...`：容器识别到了显卡。
 - `torch_compile_smoke=...`：`torch.compile` 的简单测试跑通。
+- `hdf5_smoke=...`：HDF5 读写依赖跑通。
 - `verify_cuda=ok`：基础环境正常。
 
 ### 4. 进入容器手动操作
@@ -93,7 +94,7 @@ docker compose run --rm diffusion-toybox bash
 
 ```powershell
 docker compose run --rm -v "D:\fractal_data:/data" diffusion-toybox python main.py `
-  --data-root /data/images `
+  --data-root /data/fractals.h5 `
   --output-dir runs/fractal_edm_128 `
   --batch-size 10 `
   --grad-accum 14
@@ -103,12 +104,12 @@ docker compose run --rm -v "D:\fractal_data:/data" diffusion-toybox python main.
 
 ## 生成训练数据
 
-项目默认训练 512x512 的分形叶子图，训练时再缩放到 128x128。推荐先生成一批图片：
+项目默认生成 `128x128` 的 HDF5 数据，和默认训练分辨率一致。推荐先生成一批数据：
 
 ```bash
 docker compose run --rm diffusion-toybox python fractal_generator.py \
   --count 300000 \
-  --size 512 \
+  --size 128 \
   --out generated_fractals \
   --workers 8
 ```
@@ -116,8 +117,12 @@ docker compose run --rm diffusion-toybox python fractal_generator.py \
 常用参数解释：
 
 - `--count`：生成多少张图片。越多越不容易过拟合，但生成和训练都更久。
-- `--size`：生成图片边长。默认训练会缩到 `--image-size 128`，所以生成 512 可以保留更多原始细节。
-- `--out`：输出目录。图片会放到 `generated_fractals/images`。
+- `--size`：生成图片边长。默认 `128`，会写入 `generated_fractals/fractals.h5` 并可直接训练；如果想先生成更高分辨率数据，也可以改成 `256` 或 `512`，训练时再由 dataset 缩到 `--image-size 128`。
+- `--format`：输出格式，默认 `hdf5`。如果还想保留 PNG 图片，可以用 `--format both`；只想生成旧版图片目录可以用 `--format png`。
+- `--hdf5-name`：HDF5 文件名，默认 `fractals.h5`。
+- `--supersample`：内部渲染倍率，默认 `2`，也就是先在 `size * 2` 上渲染再下采样，边缘更干净但生成更慢。
+- `--quality-retries`：随机视口质量重试次数，默认 `3`，会优先避开太空或裁切太重的样本。
+- `--out`：输出目录。默认 HDF5 会写到 `generated_fractals/fractals.h5`；使用 `--format png` 或 `--format both` 时，PNG 会写到 `generated_fractals/images`。
 - `--workers`：并行生成进程数。CPU 核心多可以开大一些；如果电脑卡顿就调小。
 
 ## 开始训练
@@ -128,7 +133,7 @@ docker compose run --rm diffusion-toybox python fractal_generator.py \
 
 ```bash
 docker compose run --rm diffusion-toybox python main.py \
-  --data-root generated_fractals/images \
+  --data-root generated_fractals/fractals.h5 \
   --output-dir runs/fractal_edm_128 \
   --batch-size 10 \
   --grad-accum 14 \
@@ -137,7 +142,7 @@ docker compose run --rm diffusion-toybox python main.py \
 
 这条命令做了几件事：
 
-- 从 `generated_fractals/images` 读取训练图片。
+- 从 `generated_fractals/fractals.h5` 读取训练图片。
 - 把训练输出写到 `runs/fractal_edm_128`。
 - 每次放 `10` 张图进 GPU，适合 16GB 显存。
 - 累积 `14` 次小 batch 后再更新一次模型，等效 batch size 是 `140`。
@@ -149,7 +154,7 @@ docker compose run --rm diffusion-toybox python main.py \
 
 ```bash
 docker compose run --rm diffusion-toybox python main.py \
-  --data-root generated_fractals/images \
+  --data-root generated_fractals/fractals.h5 \
   --output-dir runs/fractal_edm_128_bs16 \
   --batch-size 16 \
   --grad-accum 8 \
@@ -162,7 +167,7 @@ docker compose run --rm diffusion-toybox python main.py \
 
 ```bash
 docker compose run --rm diffusion-toybox python main.py \
-  --data-root generated_fractals/images \
+  --data-root generated_fractals/fractals.h5 \
   --output-dir runs/fractal_edm_128_lowmem \
   --batch-size 8 \
   --grad-accum 16 \
@@ -173,7 +178,7 @@ docker compose run --rm diffusion-toybox python main.py \
 
 ```bash
 docker compose run --rm diffusion-toybox python main.py \
-  --data-root generated_fractals/images \
+  --data-root generated_fractals/fractals.h5 \
   --output-dir runs/fractal_edm_128_checkpointing \
   --batch-size 8 \
   --grad-accum 16 \
@@ -204,7 +209,7 @@ docker compose run --rm diffusion-toybox python main.py \
 
 ```bash
 docker compose run --rm diffusion-toybox python main.py \
-  --data-root generated_fractals/images \
+  --data-root generated_fractals/fractals.h5 \
   --output-dir runs/debug_speed \
   --batch-size 10 \
   --grad-accum 14 \
@@ -222,7 +227,7 @@ docker compose run --rm diffusion-toybox python main.py \
 
 ```bash
 docker compose run --rm diffusion-toybox python main.py \
-  --data-root generated_fractals/images \
+  --data-root generated_fractals/fractals.h5 \
   --output-dir runs/fractal_edm_128 \
   --resume runs/fractal_edm_128/checkpoints/latest.pt
 ```
@@ -231,7 +236,7 @@ docker compose run --rm diffusion-toybox python main.py \
 
 ```bash
 docker compose run --rm diffusion-toybox python main.py \
-  --data-root generated_fractals/images \
+  --data-root generated_fractals/fractals.h5 \
   --output-dir runs/fractal_finetune \
   --init-from runs/fractal_edm_128/checkpoints/latest.pt \
   --batch-size 10 \
@@ -245,6 +250,7 @@ docker compose run --rm diffusion-toybox python main.py \
 ### 数据和 batch
 
 - `--image-size`：训练时使用的图片边长。默认 `128`。越大越清晰，但显存和训练时间会快速上涨。
+- `--data-root`：训练数据路径。默认是 `generated_fractals/fractals.h5`；如果用 `fractal_generator.py --format png` 生成旧版图片目录，也可以填 `generated_fractals/images`。
 - `--batch-size`：一次塞进 GPU 的图片数量。它最直接影响显存；OOM 时优先降低它。16GB 显存建议从 `10` 开始。
 - `--grad-accum`：梯度累积次数。可以理解成“先看几批图，再统一更新一次模型”。它增大时显存变化不大，但一次有效更新看到的图片更多，训练通常更稳。
 - `effective batch size`：等效 batch size，等于 `batch-size * grad-accum`。例如 `10 * 14 = 140`。
@@ -289,7 +295,7 @@ docker compose run --rm diffusion-toybox python main.py \
 
 ```bash
 docker compose run --rm diffusion-toybox python main.py \
-  --data-root generated_fractals/images \
+  --data-root generated_fractals/fractals.h5 \
   --output-dir runs/debug_speed \
   --batch-size 10 \
   --grad-accum 14 \
@@ -431,21 +437,27 @@ docker run --rm --gpus all nvidia/cuda:12.6.3-cudnn-runtime-ubuntu24.04 nvidia-s
 
 通常是 `torch.compile` 第一次编译。等编译完成后，再看后续 step 的速度。测速时建议用 `--profile-timing` 并关闭采样/保存。
 
-### 图片路径找不到
+### 数据路径找不到
 
-确认图片实际在容器能看到的位置。项目目录内推荐放：
+默认生成器会写 HDF5，确认文件实际在容器能看到的位置。项目目录内推荐放：
 
 ```text
-generated_fractals/images/fractal_000000.png
+generated_fractals/fractals.h5
 ```
 
 然后训练用：
 
 ```bash
+--data-root generated_fractals/fractals.h5
+```
+
+如果你用 `fractal_generator.py --format png` 生成旧版图片目录，也可以使用：
+
+```bash
 --data-root generated_fractals/images
 ```
 
-如果数据在项目目录外，使用 `-v "宿主机路径:/data"` 挂载，再写 `--data-root /data/images`。
+如果数据在项目目录外，使用 `-v "宿主机路径:/data"` 挂载，再写 `--data-root /data/fractals.h5`；PNG 目录则写 `--data-root /data/images`。
 
 ### OOM 怎么办
 

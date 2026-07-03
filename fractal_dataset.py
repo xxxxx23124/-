@@ -1,11 +1,15 @@
 import os
 import random
 from pathlib import Path
-from typing import Iterable, Optional, Sequence, Union
+from typing import Optional, Sequence, Union
 
 from PIL import Image
 from torch.utils.data import Dataset
 from torchvision import transforms
+
+
+HDF5_IMAGE_DATASET = "images"
+HDF5_EXTENSIONS = (".h5", ".hdf5")
 
 
 class RandomDihedralTransform:
@@ -37,15 +41,22 @@ class FractalDataset(Dataset):
         root: Union[str, os.PathLike] = None,
         image_size: int = 128,
         extensions: Optional[Sequence[str]] = None,
+        hdf5_dataset: str = HDF5_IMAGE_DATASET,
         random_horizontal_flip: bool = True,
         random_geometric_augment: bool = True,
     ):
         super().__init__()
         if root is None:
-            root = Path(__file__).resolve().parents[1] / "generated_fractals" / "images"
+            root = Path(__file__).resolve().parent / "generated_fractals" / "fractals.h5"
         self.root = Path(root)
         self.extensions = tuple(ext.lower() for ext in (extensions or (".png", ".jpg", ".jpeg", ".bmp")))
-        self.image_paths = self._scan_images(self.root)
+        self.hdf5_dataset = hdf5_dataset
+        self._hdf5_file = None
+        self._hdf5_length = 0
+        self._uses_hdf5 = self.root.suffix.lower() in HDF5_EXTENSIONS
+        self.image_paths = [] if self._uses_hdf5 else self._scan_images(self.root)
+        if self._uses_hdf5:
+            self._hdf5_length = self._read_hdf5_length(self.root, self.hdf5_dataset)
 
         transform_steps = [transforms.Resize((image_size, image_size))]
         if random_geometric_augment:
@@ -60,7 +71,7 @@ class FractalDataset(Dataset):
         )
         self.transform = transforms.Compose(transform_steps)
 
-        print(f"Found {len(self.image_paths)} fractal images in: {self.root}")
+        print(f"Found {len(self)} fractal images in: {self.root}")
 
     def _scan_images(self, root: Path) -> list[Path]:
         if not root.exists():
@@ -68,19 +79,79 @@ class FractalDataset(Dataset):
             return []
         return sorted(path for path in root.rglob("*") if path.suffix.lower() in self.extensions)
 
+    def _read_hdf5_length(self, path: Path, dataset_name: str) -> int:
+        if not path.exists():
+            print(f"Warning: fractal HDF5 file not found: {path}")
+            return 0
+        h5py = self._import_h5py()
+        with h5py.File(path, "r") as hdf5_file:
+            if dataset_name not in hdf5_file:
+                print(f"Warning: HDF5 dataset {dataset_name!r} not found in: {path}")
+                return 0
+            dataset = hdf5_file[dataset_name]
+            if dataset.ndim != 4 or dataset.shape[-1] != 3:
+                raise ValueError(f"Expected HDF5 images shaped (N, H, W, 3), got {dataset.shape}.")
+            return int(dataset.shape[0])
+
+    def _import_h5py(self):
+        try:
+            import h5py
+        except ImportError as exc:
+            raise RuntimeError("Reading HDF5 fractal datasets requires h5py. Install requirements.txt first.") from exc
+        return h5py
+
+    def _get_hdf5_file(self):
+        if self._hdf5_file is None:
+            h5py = self._import_h5py()
+            self._hdf5_file = h5py.File(self.root, "r")
+        return self._hdf5_file
+
+    def close(self) -> None:
+        hdf5_file = self._hdf5_file
+        self._hdf5_file = None
+        if hdf5_file is not None:
+            hdf5_file.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        self.close()
+        return False
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state["_hdf5_file"] = None
+        return state
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
     def __len__(self):
+        if self._uses_hdf5:
+            return self._hdf5_length
         return len(self.image_paths)
 
     def __getitem__(self, idx):
-        if not self.image_paths:
+        if len(self) == 0:
             raise RuntimeError(f"No images found in {self.root}. Run fractal_generator.py first.")
 
-        path = self.image_paths[idx]
         try:
-            image = Image.open(path).convert("RGB")
+            if self._uses_hdf5:
+                hdf5_file = self._get_hdf5_file()
+                image_array = hdf5_file[self.hdf5_dataset][idx]
+                image = Image.fromarray(image_array).convert("RGB")
+            else:
+                path = self.image_paths[idx]
+                with Image.open(path) as image_file:
+                    image = image_file.convert("RGB")
             return self.transform(image)
         except Exception as exc:
-            print(f"Error loading image: {path}, Error: {exc}")
+            source = f"{self.root}:{idx}" if self._uses_hdf5 else str(self.image_paths[idx])
+            print(f"Error loading image: {source}, Error: {exc}")
             return self.__getitem__((idx + 1) % len(self))
 
 

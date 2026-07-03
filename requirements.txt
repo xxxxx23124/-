@@ -2,3 +2,4 @@ numpy
 pillow
 tqdm
 numba
+h5py

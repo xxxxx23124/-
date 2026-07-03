@@ -1,4 +1,8 @@
 import platform
+import tempfile
+
+import h5py
+import numpy as np
 
 import torch
 
@@ -40,6 +44,13 @@ def main() -> None:
 
     max_diff = (y_eager - y_compiled).abs().max().item()
     print(f"torch_compile_smoke=max_diff:{max_diff:.6g}")
+
+    with tempfile.NamedTemporaryFile(suffix=".h5") as tmp:
+        with h5py.File(tmp.name, "w") as hdf5_file:
+            hdf5_file.create_dataset("images", data=np.zeros((1, 8, 8, 3), dtype=np.uint8))
+        with h5py.File(tmp.name, "r") as hdf5_file:
+            hdf5_shape = tuple(hdf5_file["images"].shape)
+    print(f"hdf5_smoke=shape:{hdf5_shape}")
     print("verify_cuda=ok")
 
 
