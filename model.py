@@ -14,6 +14,7 @@ class TransUNetConfig:
     sigma_emb_dim: int = 192
     sigma_hidden_dim: int = 384
     sigma_layers: int = 4
+    sigma_fourier_scale: float = 16.0
     num_experts: int = 4
     attn_head_dim: int = 64
     rope_base: float = 500.0
@@ -30,6 +31,7 @@ class TransUNetConfig:
     bottleneck_inner_channels: int = 512
     bottleneck_layers: int = 4
     bottleneck_heads: int = 8
+    bottleneck_ffn_mult: float = 4.0
     encoder_attn_levels: tuple[int, ...] = (2,)
     decoder_attn_levels: tuple[int, ...] = (0,)
     encoder_attn_heads: int = 4
@@ -485,7 +487,6 @@ class SigmaCondConv2d(nn.Module):
                  groups: int = 1,
                  bias: bool = False,
                  num_experts: int = 4,
-                 gating_noise_std: float = 1e-2,
                  router_temperature: float = 1.0,
                  collect_router_auxiliary_loss: bool = True, ):
         super().__init__()
@@ -501,7 +502,6 @@ class SigmaCondConv2d(nn.Module):
         self.padding = padding
         self.groups = groups
         self.num_experts = num_experts
-        self.gating_noise_std = gating_noise_std
         self.router_temperature = router_temperature
         self.collect_router_auxiliary_loss = collect_router_auxiliary_loss
 
@@ -1252,7 +1252,8 @@ class DiffusionTransUNet(nn.Module):
         )
         self.sigma_embedding = factory.get_sigma_embedding(
             hidden_dim=c.sigma_hidden_dim,
-            num_layers=c.sigma_layers
+            num_layers=c.sigma_layers,
+            fourier_scale=c.sigma_fourier_scale
         )
 
         self.stem = Stem(in_channels=in_channels, out_channels=c.stem_channels, factory=factory)
@@ -1295,7 +1296,8 @@ class DiffusionTransUNet(nn.Module):
             num_layers=c.bottleneck_layers,
             num_heads=c.bottleneck_heads,
             factory=factory,
-            gradient_checkpointing=c.gradient_checkpointing
+            gradient_checkpointing=c.gradient_checkpointing,
+            ffn_mult=c.bottleneck_ffn_mult
         )
 
         self.upsamples = nn.ModuleList()
@@ -1352,6 +1354,10 @@ class DiffusionTransUNet(nn.Module):
             raise ValueError("attn_head_dim must be divisible by 4 for RoPE2D.")
         if c.router_temperature <= 0:
             raise ValueError("router_temperature must be positive.")
+        if c.sigma_fourier_scale <= 0:
+            raise ValueError("sigma_fourier_scale must be positive.")
+        if c.bottleneck_ffn_mult <= 0:
+            raise ValueError("bottleneck_ffn_mult must be positive.")
         if not isinstance(c.dual_path_expansion_ratio, int) or isinstance(c.dual_path_expansion_ratio, bool):
             raise ValueError("dual_path_expansion_ratio must be an integer.")
         if c.dual_path_expansion_ratio <= 0:
