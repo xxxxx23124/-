@@ -58,7 +58,12 @@ class FractalDataset(Dataset):
         if self._uses_hdf5:
             self._hdf5_length = self._read_hdf5_length(self.root, self.hdf5_dataset)
 
-        transform_steps = [transforms.Resize((image_size, image_size))]
+        transform_steps = [
+            transforms.Lambda(
+                lambda img: img if img.size == (image_size, image_size) 
+                else transforms.functional.resize(img, (image_size, image_size))
+            )
+        ]
         if random_geometric_augment:
             transform_steps.append(RandomDihedralTransform())
         elif random_horizontal_flip:
