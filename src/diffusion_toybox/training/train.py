@@ -15,9 +15,9 @@ from torch.utils.data import DataLoader
 from torchvision.utils import save_image
 from tqdm.auto import tqdm
 
-from edm import EDMConfig, EDMTrainer, TorchCompileConfig, load_checkpoint, save_checkpoint
-from fractal_dataset import FractalDataset
-from model import DiffusionTransUNet, TransUNetConfig
+from src.diffusion_toybox.diffusion.edm import EDMConfig, EDMTrainer, TorchCompileConfig, load_checkpoint, save_checkpoint
+from src.diffusion_toybox.data.fractal_dataset import FractalDataset
+from src.diffusion_toybox.models.transunet import DiffusionTransUNet, TransUNetConfig
 
 try:
     import numpy as np

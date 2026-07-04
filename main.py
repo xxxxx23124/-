@@ -3,7 +3,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import fields
 
-from train import TrainConfig, train
+from src.diffusion_toybox.training.train import TrainConfig, train
 
 
 def string_tuple(value: str) -> tuple[str, ...]:
