@@ -73,11 +73,11 @@ python main.py --web
 
 在 Web UI 中可以从默认配置开始调整：
 
-- `data.batch_size = 10`
-- `data.gradient_accumulation_steps = 14`
+- `data.batch_size = 28`
+- `data.gradient_accumulation_steps = 5`
 - `data.total_steps = 200000`
 
-这样等效 batch size 是 `10 * 14 = 140`。如果 OOM，优先降低 `batch_size`，再提高 `gradient_accumulation_steps` 保持接近的等效 batch size；仍然 OOM 时再开启 `model.gradient_checkpointing`。
+这样等效 batch size 是 `28 * 5 = 140`。如果 OOM，优先降低 `batch_size`，再提高 `gradient_accumulation_steps` 保持接近的等效 batch size；仍然 OOM 时再开启 `model.gradient_checkpointing`。
 
 ## 训练输出
 
