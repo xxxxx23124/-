@@ -5,6 +5,8 @@ const state = {
   pollTimer: null,
 };
 
+const CURRENT_RUN_STORAGE_KEY = "diffusionToybox.currentRunId";
+
 const form = document.querySelector("#config-form");
 const toast = document.querySelector("#toast");
 const savedList = document.querySelector("#saved-config-list");
@@ -24,6 +26,33 @@ function showToast(message) {
   }, 2600);
 }
 
+function rememberRunId(runId) {
+  if (!runId) {
+    return;
+  }
+  try {
+    window.localStorage.setItem(CURRENT_RUN_STORAGE_KEY, runId);
+  } catch (_) {
+    // The page can still work if the browser blocks localStorage.
+  }
+}
+
+function loadRememberedRunId() {
+  try {
+    return window.localStorage.getItem(CURRENT_RUN_STORAGE_KEY);
+  } catch (_) {
+    return null;
+  }
+}
+
+function clearRememberedRunId() {
+  try {
+    window.localStorage.removeItem(CURRENT_RUN_STORAGE_KEY);
+  } catch (_) {
+    // Ignore storage errors; the server state is still the source of truth.
+  }
+}
+
 async function api(path, options = {}) {
   const response = await fetch(path, {
     headers: { "Content-Type": "application/json", ...(options.headers || {}) },
@@ -37,7 +66,9 @@ async function api(path, options = {}) {
     } catch (_) {
       // Keep the HTTP status text when the response is not JSON.
     }
-    throw new Error(detail);
+    const error = new Error(detail);
+    error.status = response.status;
+    throw error;
   }
   return response.json();
 }
@@ -216,6 +247,7 @@ async function loadSavedConfig() {
 
 function renderRunStatus(run) {
   state.currentRunId = run.run_id;
+  rememberRunId(run.run_id);
   runSummary.innerHTML = `
     <strong>${run.status}</strong><br>
     Run ID: ${run.run_id}<br>
@@ -239,15 +271,81 @@ function renderRunStatus(run) {
   }
 }
 
+function clearRunStatus(message = "还没有启动训练。") {
+  state.currentRunId = null;
+  clearRememberedRunId();
+  runSummary.textContent = message;
+  metricsOutput.textContent = "暂无指标。";
+  logOutput.textContent = "暂无日志。";
+  sampleBox.textContent = "暂无 sample。";
+  stopButton.disabled = true;
+  refreshButton.disabled = true;
+}
+
+function stopRunPolling() {
+  window.clearInterval(state.pollTimer);
+  state.pollTimer = null;
+}
+
+function syncRunPolling(run) {
+  stopRunPolling();
+  if (run.status === "running") {
+    state.pollTimer = window.setInterval(() => {
+      refreshCurrentRun().catch((error) => showToast(error.message));
+    }, 2500);
+  }
+}
+
 async function refreshCurrentRun() {
   if (!state.currentRunId) {
     return;
   }
-  const run = await api(`/api/runs/${encodeURIComponent(state.currentRunId)}`);
+  let run;
+  try {
+    run = await api(`/api/runs/${encodeURIComponent(state.currentRunId)}`);
+  } catch (error) {
+    if (error.status === 404) {
+      stopRunPolling();
+      clearRunStatus("没有找到已记录的训练。请重新启动训练或刷新后端。此情况通常发生在 Web 后端重启后。");
+      return;
+    }
+    throw error;
+  }
   renderRunStatus(run);
   if (run.status !== "running") {
-    window.clearInterval(state.pollTimer);
-    state.pollTimer = null;
+    stopRunPolling();
+  }
+}
+
+async function findRunToRestore() {
+  const rememberedRunId = loadRememberedRunId();
+  if (rememberedRunId) {
+    try {
+      return await api(`/api/runs/${encodeURIComponent(rememberedRunId)}`);
+    } catch (error) {
+      if (error.status !== 404) {
+        throw error;
+      }
+      clearRememberedRunId();
+    }
+  }
+
+  const runs = await api("/api/runs");
+  if (!Array.isArray(runs) || runs.length === 0) {
+    return null;
+  }
+  return runs.find((run) => run.status === "running") || runs[0];
+}
+
+async function restoreRunStatus() {
+  const run = await findRunToRestore();
+  if (!run) {
+    return;
+  }
+  renderRunStatus(run);
+  syncRunPolling(run);
+  if (run.status === "running") {
+    showToast("已恢复正在训练的状态");
   }
 }
 
@@ -259,10 +357,7 @@ async function startRun() {
   });
   renderRunStatus(run);
   showToast("训练已启动");
-  window.clearInterval(state.pollTimer);
-  state.pollTimer = window.setInterval(() => {
-    refreshCurrentRun().catch((error) => showToast(error.message));
-  }, 2500);
+  syncRunPolling(run);
 }
 
 async function stopRun() {
@@ -271,6 +366,7 @@ async function stopRun() {
   }
   const run = await api(`/api/runs/${encodeURIComponent(state.currentRunId)}/stop`, { method: "POST" });
   renderRunStatus(run);
+  syncRunPolling(run);
   showToast("已请求停止训练");
 }
 
@@ -293,6 +389,7 @@ async function init() {
   state.config = config;
   renderConfigForm();
   await refreshSavedConfigs();
+  await restoreRunStatus();
 }
 
 init().catch((error) => showToast(error.message));
