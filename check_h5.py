@@ -1,32 +1,44 @@
 import h5py
+import numpy as np
+from tqdm import tqdm
+import sys
 
-FILE_PATH = "generated_fractals/fractals.h5" 
+FILE_PATH = "generated_fractals/fractals.h5"
+BATCH_SIZE = 2000 
 
-def fix_hdf5():
+def strict_check():
+    print(f"开始数据完整性校验。打开文件: {FILE_PATH}")
     try:
-        with h5py.File(FILE_PATH, "a") as f:
-            len_img = f["images"].shape[0]
-            len_meta = f["metadata_json"].shape[0]
-            len_idx = f["indices"].shape[0]
-            len_seed = f["seeds"].shape[0]
-            len_func = f["function_ids"].shape[0]
-            
-            lengths = [len_img, len_meta, len_idx, len_seed, len_func]
-            print(f"当前长度: Images: {len_img}, Meta: {len_meta}, Index: {len_idx}, Seed: {len_seed}, Func: {len_func}")
-            
-            if len(set(lengths)) > 1:
-                min_len = min(lengths)
-                print(f"检测到断电导致不同步，自动对齐到 {min_len}...")
-                f["images"].resize((min_len, *f["images"].shape[1:]))
-                f["metadata_json"].resize((min_len,))
-                f["indices"].resize((min_len,))
-                f["seeds"].resize((min_len,))
-                f["function_ids"].resize((min_len,))
-                print("修复成功！")
-            else:
-                print("文件结构完好，没有损坏！")
+        with h5py.File(FILE_PATH, "r") as f:
+            images = f["images"]
+            total_images = images.shape[0]
+            print(f"总计待校验图片数量: {total_images}")
+            print("正在逐块读取并解压数据...")
+
+            with tqdm(total=total_images, desc="校验进度", unit="img") as pbar:
+                for i in range(0, total_images, BATCH_SIZE):
+                    end = min(i + BATCH_SIZE, total_images)
+                    try:
+                        # 切片操作将强制 HDF5 底层进行 I/O 读取与 Gzip 解压
+                        batch_data = images[i:end][...]
+                        
+                        # 执行基础计算，确保内存载入无误
+                        _ = np.max(batch_data)
+                        
+                    except Exception as e:
+                        print(f"\n[错误] 检测到数据损坏，位于索引 {i} 至 {end-1} 之间。")
+                        print(f"错误详情: {e}")
+                        print("原因分析: 该区间内可能存在不完整的压缩块。")
+                        sys.exit(1)
+                        
+                    pbar.update(end - i)
+
+        print("\n校验通过。")
+        print(f"共计 {total_images} 张图片均可正常读取与解压。")
+        print("文件数据完整，未检测到损坏块。")
+
     except Exception as e:
-        print(f"HDF5 文件可能已严重损坏: {e}")
+        print(f"读取文件时发生异常: {e}")
 
 if __name__ == "__main__":
-    fix_hdf5()
+    strict_check()
