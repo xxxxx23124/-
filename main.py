@@ -2,8 +2,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import sys
-from pathlib import Path
 
 from src.diffusion_toybox.config import TrainConfig, default_train_config, save_train_config
 from src.diffusion_toybox.training.train import train
@@ -29,19 +27,6 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
-    raw_args = sys.argv[1:]
-    commands = {"train", "validate-config", "write-default-config", "web"}
-    if raw_args and raw_args[0] == "--web":
-        from src.diffusion_toybox.web.app import run_dev_server
-
-        run_dev_server()
-        return
-    if raw_args and raw_args[0] not in commands and not raw_args[0].startswith("-"):
-        if len(raw_args) > 1:
-            raise SystemExit("Usage: python main.py [path/to/train.yaml]")
-        train(TrainConfig.from_file(Path(raw_args[0])))
-        return
-
     parser = build_parser()
     args = parser.parse_args()
 

@@ -22,15 +22,12 @@ from src.diffusion_toybox.web.runs import RunManager, read_jsonl_tail
 
 
 FRONTEND_DIST = PROJECT_ROOT / "frontend" / "dist"
-LEGACY_STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 app = FastAPI(title="DiffusionToybox Experiment Panel")
 run_manager = RunManager()
 
 if (FRONTEND_DIST / "assets").exists():
     app.mount("/assets", StaticFiles(directory=FRONTEND_DIST / "assets"), name="assets")
-if LEGACY_STATIC_DIR.exists():
-    app.mount("/legacy-static", StaticFiles(directory=LEGACY_STATIC_DIR), name="legacy-static")
 
 
 def _validation_error(exc: ValidationError) -> HTTPException:
@@ -143,27 +140,9 @@ def get_artifact(run_id: str, kind: str, name: str) -> FileResponse:
     return FileResponse(path)
 
 
-# Backward-compatible aliases for the previous browser page while the new UI migrates.
-@app.get("/api/config/schema")
-def legacy_config_schema() -> dict[str, Any]:
-    return config_schema()
-
-
-@app.get("/api/config/default")
-def legacy_default_config() -> dict[str, Any]:
-    return default_config()
-
-
-@app.get("/api/config/saved")
-def legacy_saved_configs() -> list[dict[str, Any]]:
-    return saved_configs()
-
-
 def _frontend_index() -> Path | None:
     if (FRONTEND_DIST / "index.html").exists():
         return FRONTEND_DIST / "index.html"
-    if (LEGACY_STATIC_DIR / "index.html").exists():
-        return LEGACY_STATIC_DIR / "index.html"
     return None
 
 
@@ -177,6 +156,8 @@ def index() -> Response:
 
 @app.get("/{full_path:path}", response_model=None)
 def spa_fallback(full_path: str) -> Response:
+    if full_path.startswith("api/") or full_path.startswith("legacy-static"):
+        raise HTTPException(status_code=404, detail="Not found.")
     if FRONTEND_DIST.exists():
         candidate = (FRONTEND_DIST / full_path).resolve()
         if FRONTEND_DIST.resolve() in candidate.parents and candidate.exists() and candidate.is_file():

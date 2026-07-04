@@ -20,6 +20,11 @@ class WebTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["data"]["batch_size"], 16)
 
+    def test_legacy_config_api_is_removed(self) -> None:
+        client = TestClient(app)
+        response = client.get("/api/config/default")
+        self.assertEqual(response.status_code, 404)
+
     def test_config_validation_reports_errors(self) -> None:
         client = TestClient(app)
         config = default_train_config().as_plain_dict()

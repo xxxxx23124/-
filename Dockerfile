@@ -4,7 +4,7 @@ ARG UBUNTU_VERSION=24.04
 FROM node:22-bookworm AS frontend-build
 
 WORKDIR /workspace/frontend
-COPY frontend/package.json frontend/pnpm-lock.yaml ./
+COPY frontend/package.json frontend/pnpm-lock.yaml frontend/pnpm-workspace.yaml ./
 RUN corepack enable && pnpm install --frozen-lockfile
 COPY frontend ./
 RUN pnpm run build

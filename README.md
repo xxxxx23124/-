@@ -44,13 +44,6 @@ python main.py web
 python main.py train configs/defaults/train.yaml
 ```
 
-旧入口仍可用：
-
-```bash
-python main.py configs/defaults/train.yaml
-python main.py --web
-```
-
 校验并输出规范化配置：
 
 ```bash
