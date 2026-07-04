@@ -6,43 +6,64 @@ import torch.nn.functional as F
 import torch.nn.init as init
 from torch.utils.checkpoint import checkpoint
 
+from src.diffusion_toybox.config.loader import load_train_config_dict
+
+
+_TRAIN_DEFAULTS = load_train_config_dict()
+_DATA_DEFAULTS = _TRAIN_DEFAULTS["data"]
+_EDM_DEFAULTS = _TRAIN_DEFAULTS["edm"]
+_MODEL_DEFAULTS = _TRAIN_DEFAULTS["model"]
+
+
+def _tuple_default(name: str) -> tuple:
+    return tuple(_MODEL_DEFAULTS[name])
+
+
+def _optional_tuple_default(name: str) -> tuple | None:
+    value = _MODEL_DEFAULTS[name]
+    return None if value is None else tuple(value)
+
+
+def _default_rope_size() -> int:
+    image_size = _DATA_DEFAULTS["image_size"]
+    return image_size if isinstance(image_size, int) else int(image_size[0])
 
 
 @dataclass
 class TransUNetConfig:
-    image_size: int | tuple[int, int] = 128
-    sigma_emb_dim: int = 192
-    sigma_hidden_dim: int = 384
-    sigma_layers: int = 4
-    sigma_fourier_scale: float = 16.0
-    num_experts: int = 4
-    attn_head_dim: int = 64
-    rope_base: float = 500.0
-    rope_max_size: int | tuple[int, int] | None = None
-    groups: int = 4
-    dense_inc: int = 12
-    dual_path_expansion_ratio: int = 4
-    stem_channels: int = 48
-    encoder_channels: tuple[int, ...] = (48, 96, 220)
-    encoder_blocks: tuple[int, ...] = (1, 2, 3)
-    decoder_blocks: tuple[int, ...] = (3, 2, 1)
-    decoder_channels: tuple[int, ...] | None = (220, 96, 48)
-    bottleneck_channels: int = 384
-    bottleneck_inner_channels: int = 512
-    bottleneck_layers: int = 4
-    bottleneck_heads: int = 8
-    bottleneck_ffn_mult: float = 4.0
-    encoder_attn_levels: tuple[int, ...] = (2,)
-    decoder_attn_levels: tuple[int, ...] = (0,)
-    encoder_attn_heads: int = 4
-    decoder_attn_heads: int = 4
-    ortho_weight: float = 1e-6
-    router_temperature: float = 1.0
-    router_balance_weight: float = 1e-6
-    router_entropy_weight: float = 0.0
-    collect_router_auxiliary_loss: bool = True
-    sigma_cond_conv_roles: tuple[str, ...] = ("dual_path_spatial", "bottleneck_proj", "final")
-    gradient_checkpointing: bool = False
+    image_size: int | tuple[int, int] = _DATA_DEFAULTS["image_size"]
+    sigma_emb_dim: int = _MODEL_DEFAULTS["sigma_emb_dim"]
+    sigma_hidden_dim: int = _MODEL_DEFAULTS["sigma_hidden_dim"]
+    sigma_layers: int = _MODEL_DEFAULTS["sigma_layers"]
+    sigma_fourier_scale: float = _MODEL_DEFAULTS["sigma_fourier_scale"]
+    num_experts: int = _MODEL_DEFAULTS["num_experts"]
+    attn_head_dim: int = _MODEL_DEFAULTS["attn_head_dim"]
+    rope_base: float = _MODEL_DEFAULTS["rope_base"]
+    rope_max_size: int | tuple[int, int] | None = _MODEL_DEFAULTS["rope_max_size"]
+    groups: int = _MODEL_DEFAULTS["groups"]
+    dense_inc: int = _MODEL_DEFAULTS["dense_inc"]
+    dual_path_expansion_ratio: int = _MODEL_DEFAULTS["dual_path_expansion_ratio"]
+    stem_channels: int = _MODEL_DEFAULTS["stem_channels"]
+    encoder_channels: tuple[int, ...] = _tuple_default("encoder_channels")
+    encoder_blocks: tuple[int, ...] = _tuple_default("encoder_blocks")
+    decoder_blocks: tuple[int, ...] = _tuple_default("decoder_blocks")
+    decoder_channels: tuple[int, ...] | None = _optional_tuple_default("decoder_channels")
+    bottleneck_channels: int = _MODEL_DEFAULTS["bottleneck_channels"]
+    bottleneck_inner_channels: int = _MODEL_DEFAULTS["bottleneck_inner_channels"]
+    bottleneck_layers: int = _MODEL_DEFAULTS["bottleneck_layers"]
+    bottleneck_heads: int = _MODEL_DEFAULTS["bottleneck_heads"]
+    bottleneck_ffn_mult: float = _MODEL_DEFAULTS["bottleneck_ffn_mult"]
+    encoder_attn_levels: tuple[int, ...] = _tuple_default("encoder_attn_levels")
+    decoder_attn_levels: tuple[int, ...] = _tuple_default("decoder_attn_levels")
+    encoder_attn_heads: int = _MODEL_DEFAULTS["encoder_attn_heads"]
+    decoder_attn_heads: int = _MODEL_DEFAULTS["decoder_attn_heads"]
+    ortho_weight: float = _MODEL_DEFAULTS["ortho_weight"]
+    router_temperature: float = _MODEL_DEFAULTS["router_temperature"]
+    router_balance_weight: float = _MODEL_DEFAULTS["router_balance_weight"]
+    router_entropy_weight: float = _MODEL_DEFAULTS["router_entropy_weight"]
+    collect_router_auxiliary_loss: bool = _EDM_DEFAULTS["use_router_auxiliary_loss"]
+    sigma_cond_conv_roles: tuple[str, ...] = _tuple_default("sigma_cond_conv_roles")
+    gradient_checkpointing: bool = _MODEL_DEFAULTS["gradient_checkpointing"]
 
 
 def _to_2tuple(value: int | tuple[int, int], name: str) -> tuple[int, int]:
@@ -117,14 +138,14 @@ class SigmaAgnosticConv2d(nn.Module):
 class Factory:
     def __init__(self,
                  sigma_emb_dim,
-                 convolution_kernel_group=4,
-                 attn_head_dim=64,
-                 rope_height=256,
-                 rope_width=256,
-                 rope_base=500.0,
-                 router_temperature=1.0,
-                 collect_router_auxiliary_loss=True,
-                 sigma_cond_conv_roles=("dual_path_spatial", "bottleneck_proj", "final"),):
+                 convolution_kernel_group=_MODEL_DEFAULTS["num_experts"],
+                 attn_head_dim=_MODEL_DEFAULTS["attn_head_dim"],
+                 rope_height=_default_rope_size(),
+                 rope_width=_default_rope_size(),
+                 rope_base=_MODEL_DEFAULTS["rope_base"],
+                 router_temperature=_MODEL_DEFAULTS["router_temperature"],
+                 collect_router_auxiliary_loss=_EDM_DEFAULTS["use_router_auxiliary_loss"],
+                 sigma_cond_conv_roles=_tuple_default("sigma_cond_conv_roles"),):
         self.sigma_emb_dim = sigma_emb_dim
         self.convolution_kernel_group = convolution_kernel_group
         self.attn_head_dim = attn_head_dim

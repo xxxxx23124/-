@@ -11,21 +11,30 @@ from typing import Any
 import torch
 import torch.nn as nn
 
+from src.diffusion_toybox.config.loader import load_train_config_dict
+
+
+_TRAIN_DEFAULTS = load_train_config_dict()
+_DATA_DEFAULTS = _TRAIN_DEFAULTS["data"]
+_OPTIMIZER_DEFAULTS = _TRAIN_DEFAULTS["optimizer"]
+_EDM_DEFAULTS = _TRAIN_DEFAULTS["edm"]
+_RUNTIME_DEFAULTS = _TRAIN_DEFAULTS["runtime"]
+
 
 @dataclass
 class TorchCompileConfig:
     """Configuration for optional torch.compile acceleration."""
 
-    enabled: bool = True
-    backend: str = "inductor"
-    mode: str | None = "default"
-    fullgraph: bool = False
-    dynamic: bool | None = None
-    require_cuda: bool = True
-    disable_on_windows: bool = True
-    suppress_errors: bool = False
-    fallback_to_eager: bool = True
-    warn_on_skip: bool = True
+    enabled: bool = _RUNTIME_DEFAULTS["torch_compile"]
+    backend: str | None = _RUNTIME_DEFAULTS["compile_backend"]
+    mode: str | None = _RUNTIME_DEFAULTS["compile_mode"]
+    fullgraph: bool = _RUNTIME_DEFAULTS["compile_fullgraph"]
+    dynamic: bool | None = _RUNTIME_DEFAULTS["compile_dynamic"]
+    require_cuda: bool = _RUNTIME_DEFAULTS["compile_require_cuda"]
+    disable_on_windows: bool = _RUNTIME_DEFAULTS["compile_disable_on_windows"]
+    suppress_errors: bool = _RUNTIME_DEFAULTS["compile_suppress_errors"]
+    fallback_to_eager: bool = _RUNTIME_DEFAULTS["compile_fallback_to_eager"]
+    warn_on_skip: bool = _RUNTIME_DEFAULTS["compile_warn_on_skip"]
 
     def validate(self) -> None:
         if not isinstance(self.enabled, bool):
@@ -49,29 +58,29 @@ class TorchCompileConfig:
 class EDMConfig:
     """Configuration for EDM training and sampling in full precision."""
 
-    sigma_data: float = 0.5
-    p_mean: float = -1.2
-    p_std: float = 1.2
-    sigma_min: float = 0.002
-    sigma_max: float = 80.0
-    rho: float = 7.0
-    num_steps: int = 32
-    s_churn: float = 0.0
-    s_min: float = 0.0
-    s_max: float = float("inf")
-    s_noise: float = 1.0
-    noise_conditioning: str = "edm"  # "edm" uses log(sigma) / 4, "sigma" passes sigma directly.
-    clamp_training_sigmas: bool = True
-    use_ortho_auxiliary_loss: bool = True
+    sigma_data: float = _EDM_DEFAULTS["sigma_data"]
+    p_mean: float = _EDM_DEFAULTS["p_mean"]
+    p_std: float = _EDM_DEFAULTS["p_std"]
+    sigma_min: float = _EDM_DEFAULTS["sigma_min"]
+    sigma_max: float = _EDM_DEFAULTS["sigma_max"]
+    rho: float = _EDM_DEFAULTS["rho"]
+    num_steps: int = _EDM_DEFAULTS["sample_num_steps"]
+    s_churn: float = _EDM_DEFAULTS["s_churn"]
+    s_min: float = _EDM_DEFAULTS["s_min"]
+    s_max: float = _EDM_DEFAULTS["s_max"]
+    s_noise: float = _EDM_DEFAULTS["s_noise"]
+    noise_conditioning: str = _EDM_DEFAULTS["noise_conditioning"]  # "edm" uses log(sigma) / 4.
+    clamp_training_sigmas: bool = _EDM_DEFAULTS["clamp_training_sigmas"]
+    use_ortho_auxiliary_loss: bool = _EDM_DEFAULTS["use_ortho_auxiliary_loss"]
     use_auxiliary_loss: bool | None = None  # Backward-compatible alias for use_ortho_auxiliary_loss.
-    use_router_auxiliary_loss: bool = False
-    gradient_accumulation_steps: int = 1
-    max_grad_norm: float | None = None
-    ema_decay: float | None = 0.999
-    channels_last: bool = False
-    allow_tf32: bool = False
-    image_key: str | None = None
-    non_blocking_to_device: bool = True
+    use_router_auxiliary_loss: bool = _EDM_DEFAULTS["use_router_auxiliary_loss"]
+    gradient_accumulation_steps: int = _DATA_DEFAULTS["gradient_accumulation_steps"]
+    max_grad_norm: float | None = _OPTIMIZER_DEFAULTS["max_grad_norm"]
+    ema_decay: float | None = _EDM_DEFAULTS["ema_decay"]
+    channels_last: bool = _RUNTIME_DEFAULTS["channels_last"]
+    allow_tf32: bool = _RUNTIME_DEFAULTS["allow_tf32"]
+    image_key: str | None = _EDM_DEFAULTS["image_key"]
+    non_blocking_to_device: bool = _EDM_DEFAULTS["non_blocking_to_device"]
     torch_compile: TorchCompileConfig | Mapping[str, Any] | None = field(default_factory=TorchCompileConfig)
 
     def validate(self) -> None:

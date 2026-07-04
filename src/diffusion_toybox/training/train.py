@@ -5,7 +5,7 @@ import math
 import random
 import time
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +15,7 @@ from torch.utils.data import DataLoader
 from torchvision.utils import save_image
 from tqdm.auto import tqdm
 
+from src.diffusion_toybox.config.loader import flatten_train_config, load_train_config_dict
 from src.diffusion_toybox.diffusion.edm import EDMConfig, EDMTrainer, TorchCompileConfig, load_checkpoint, save_checkpoint
 from src.diffusion_toybox.data.fractal_dataset import FractalDataset
 from src.diffusion_toybox.models.transunet import DiffusionTransUNet, TransUNetConfig
@@ -25,97 +26,155 @@ except ImportError:  # pragma: no cover - numpy is listed in requirements.
     np = None
 
 
-_MODEL_DEFAULTS = TransUNetConfig()
-_MODEL_CONFIG_FIELDS = (
+_TUPLE_CONFIG_FIELDS = {
     "image_size",
-    "sigma_emb_dim",
-    "num_experts",
-    "router_temperature",
+    "rope_max_size",
+    "encoder_channels",
+    "encoder_blocks",
+    "decoder_blocks",
+    "decoder_channels",
+    "encoder_attn_levels",
+    "decoder_attn_levels",
     "sigma_cond_conv_roles",
-    "ortho_weight",
-    "router_balance_weight",
-    "router_entropy_weight",
-    "gradient_checkpointing",
-)
+}
 
 
-def _default_square_image_size(config: TransUNetConfig) -> int:
-    image_size = config.image_size
+def _coerce_tuple_config_values(values: dict[str, Any]) -> dict[str, Any]:
+    values = dict(values)
+    for name in _TUPLE_CONFIG_FIELDS:
+        value = values.get(name)
+        if isinstance(value, list):
+            values[name] = tuple(value)
+    return values
+
+
+def _square_image_size(image_size: int | tuple[int, int]) -> int:
     if isinstance(image_size, int):
         return image_size
     height, width = image_size
     if height != width:
-        raise ValueError("TrainConfig only exposes square image_size defaults.")
+        raise ValueError("The current training dataset pipeline expects a square image_size.")
     return int(height)
 
 
 @dataclass
 class TrainConfig:
-    data_root: str | None = "generated_fractals/fractals.h5"
-    output_dir: str = "runs/fractal_edm_128"
-    resume: str | None = None
-    init_from: str | None = None
-    strict_init: bool = True
+    data_root: str | None
+    output_dir: str
+    resume: str | None
+    init_from: str | None
+    strict_init: bool
 
-    image_size: int = _default_square_image_size(_MODEL_DEFAULTS)
-    total_steps: int = 200_000
-    batch_size: int = 16
-    gradient_accumulation_steps: int = 8
-    num_workers: int = 4
-    pin_memory: bool = True
-    prefetch_factor: int = 2
-    random_horizontal_flip: bool = True
-    random_geometric_augment: bool = True
+    image_size: int | tuple[int, int]
+    total_steps: int
+    batch_size: int
+    gradient_accumulation_steps: int
+    num_workers: int
+    pin_memory: bool
+    prefetch_factor: int
+    random_horizontal_flip: bool
+    random_geometric_augment: bool
 
-    lr: float = 1.0e-4
-    min_lr_ratio: float = 0.1
-    warmup_steps: int = 2_000
-    weight_decay: float = 1.0e-4
-    adam_beta1: float = 0.9
-    adam_beta2: float = 0.95
-    adam_eps: float = 1.0e-8
-    adamw_foreach: bool | None = False
-    max_grad_norm: float | None = 1.0
+    lr: float
+    min_lr_ratio: float
+    warmup_steps: int
+    weight_decay: float
+    adam_beta1: float
+    adam_beta2: float
+    adam_eps: float
+    adamw_foreach: bool | None
+    max_grad_norm: float | None
 
-    sigma_data: float = 0.5
-    p_mean: float = -1.2
-    p_std: float = 1.2
-    sigma_min: float = 0.002
-    sigma_max: float = 80.0
-    rho: float = 7.0
-    sample_num_steps: int = 32
-    ema_decay: float | None = 0.999
-    allow_tf32: bool = True
-    channels_last: bool = True
-    torch_compile: bool = True
-    compile_mode: str | None = "default"
-    compile_disable_on_windows: bool = True
-    compile_suppress_errors: bool = False
-    gradient_checkpointing: bool = _MODEL_DEFAULTS.gradient_checkpointing
-    use_ortho_auxiliary_loss: bool = True
-    use_router_auxiliary_loss: bool = _MODEL_DEFAULTS.collect_router_auxiliary_loss
+    sigma_data: float
+    p_mean: float
+    p_std: float
+    sigma_min: float
+    sigma_max: float
+    rho: float
+    sample_num_steps: int
+    s_churn: float
+    s_min: float
+    s_max: float
+    s_noise: float
+    noise_conditioning: str
+    clamp_training_sigmas: bool
+    ema_decay: float | None
+    use_ortho_auxiliary_loss: bool
+    use_router_auxiliary_loss: bool
+    image_key: str | None
+    non_blocking_to_device: bool
 
-    sigma_emb_dim: int = _MODEL_DEFAULTS.sigma_emb_dim
-    num_experts: int = _MODEL_DEFAULTS.num_experts
-    router_temperature: float = _MODEL_DEFAULTS.router_temperature
-    sigma_cond_conv_roles: tuple[str, ...] = _MODEL_DEFAULTS.sigma_cond_conv_roles
-    ortho_weight: float = _MODEL_DEFAULTS.ortho_weight
-    router_balance_weight: float = _MODEL_DEFAULTS.router_balance_weight
-    router_entropy_weight: float = _MODEL_DEFAULTS.router_entropy_weight
+    sigma_emb_dim: int
+    sigma_hidden_dim: int
+    sigma_layers: int
+    sigma_fourier_scale: float
+    num_experts: int
+    attn_head_dim: int
+    rope_base: float
+    rope_max_size: int | tuple[int, int] | None
+    groups: int
+    dense_inc: int
+    dual_path_expansion_ratio: int
+    stem_channels: int
+    encoder_channels: tuple[int, ...]
+    encoder_blocks: tuple[int, ...]
+    decoder_blocks: tuple[int, ...]
+    decoder_channels: tuple[int, ...] | None
+    bottleneck_channels: int
+    bottleneck_inner_channels: int
+    bottleneck_layers: int
+    bottleneck_heads: int
+    bottleneck_ffn_mult: float
+    encoder_attn_levels: tuple[int, ...]
+    decoder_attn_levels: tuple[int, ...]
+    encoder_attn_heads: int
+    decoder_attn_heads: int
+    ortho_weight: float
+    router_temperature: float
+    router_balance_weight: float
+    router_entropy_weight: float
+    sigma_cond_conv_roles: tuple[str, ...]
+    gradient_checkpointing: bool
 
-    log_every: int = 50
-    sample_every: int = 1_000
-    save_every: int = 4_000
-    sample_at_step_zero: bool = True
-    sample_batch_size: int = 16
-    sample_nrow: int = 4
-    sample_use_ema: bool = True
-    save_at_end: bool = True
+    allow_tf32: bool
+    channels_last: bool
+    torch_compile: bool
+    compile_backend: str | None
+    compile_mode: str | None
+    compile_fullgraph: bool
+    compile_dynamic: bool | None
+    compile_require_cuda: bool
+    compile_disable_on_windows: bool
+    compile_suppress_errors: bool
+    compile_fallback_to_eager: bool
+    compile_warn_on_skip: bool
+    seed: int
+    sample_seed: int
+    device: str
+    profile_timing: bool
 
-    seed: int = 42
-    sample_seed: int = 12_345
-    device: str = "auto"
-    profile_timing: bool = False
+    log_every: int
+    sample_every: int
+    save_every: int
+    sample_at_step_zero: bool
+    sample_batch_size: int
+    sample_nrow: int
+    sample_use_ema: bool
+    save_at_end: bool
+
+    @classmethod
+    def from_mapping(cls, config: Mapping[str, Any]) -> TrainConfig:
+        values = flatten_train_config(config) if any(isinstance(v, Mapping) for v in config.values()) else dict(config)
+        values = _coerce_tuple_config_values(values)
+        valid_names = {field.name for field in fields(cls)}
+        missing = sorted(valid_names - values.keys())
+        if missing:
+            raise ValueError(f"Train config is missing required fields: {', '.join(missing)}")
+        return cls(**{key: values[key] for key in valid_names})
+
+    @classmethod
+    def from_file(cls, path: str | Path | None = None) -> TrainConfig:
+        return cls.from_mapping(load_train_config_dict(path))
 
     @property
     def effective_batch_size(self) -> int:
@@ -124,7 +183,8 @@ class TrainConfig:
     def validate(self) -> None:
         if self.resume and self.init_from:
             raise ValueError("Use either resume or init_from, not both.")
-        if self.image_size <= 0:
+        image_size = _square_image_size(self.image_size)
+        if image_size <= 0:
             raise ValueError("image_size must be positive.")
         if self.total_steps < 1:
             raise ValueError("total_steps must be at least 1.")
@@ -221,16 +281,16 @@ def make_generator(seed: int, device: torch.device | None = None) -> torch.Gener
 def create_dataloader(config: TrainConfig, device: torch.device) -> DataLoader:
     dataset = FractalDataset(
         root=config.data_root,
-        image_size=config.image_size,
+        image_size=_square_image_size(config.image_size),
         random_horizontal_flip=config.random_horizontal_flip,
         random_geometric_augment=config.random_geometric_augment,
     )
     if len(dataset) == 0:
-        raise RuntimeError("No training images were found. Check --data-root or generate the dataset first.")
+        raise RuntimeError("No training images were found. Check paths.data_root or generate the dataset first.")
     if len(dataset) < config.batch_size:
         raise RuntimeError(
             f"Dataset has {len(dataset)} images but batch_size={config.batch_size}; "
-            "lower --batch-size or provide more images."
+            "lower data.batch_size or provide more images."
         )
 
     loader_kwargs: dict[str, Any] = {
@@ -249,9 +309,13 @@ def create_dataloader(config: TrainConfig, device: torch.device) -> DataLoader:
 
 
 def create_model(config: TrainConfig) -> DiffusionTransUNet:
-    overrides = {name: getattr(config, name) for name in _MODEL_CONFIG_FIELDS}
+    overrides = {
+        field.name: getattr(config, field.name)
+        for field in fields(TransUNetConfig)
+        if hasattr(config, field.name)
+    }
     overrides["collect_router_auxiliary_loss"] = config.use_router_auxiliary_loss
-    return DiffusionTransUNet(config=replace(TransUNetConfig(), **overrides))
+    return DiffusionTransUNet(config=TransUNetConfig(**overrides))
 
 
 def count_model_parameters(model: torch.nn.Module) -> dict[str, int]:
@@ -300,6 +364,12 @@ def create_edm_config(config: TrainConfig) -> EDMConfig:
         sigma_max=config.sigma_max,
         rho=config.rho,
         num_steps=config.sample_num_steps,
+        s_churn=config.s_churn,
+        s_min=config.s_min,
+        s_max=config.s_max,
+        s_noise=config.s_noise,
+        noise_conditioning=config.noise_conditioning,
+        clamp_training_sigmas=config.clamp_training_sigmas,
         use_ortho_auxiliary_loss=config.use_ortho_auxiliary_loss,
         use_router_auxiliary_loss=config.use_router_auxiliary_loss,
         gradient_accumulation_steps=config.gradient_accumulation_steps,
@@ -307,11 +377,19 @@ def create_edm_config(config: TrainConfig) -> EDMConfig:
         ema_decay=config.ema_decay,
         channels_last=config.channels_last,
         allow_tf32=config.allow_tf32,
+        image_key=config.image_key,
+        non_blocking_to_device=config.non_blocking_to_device,
         torch_compile=TorchCompileConfig(
             enabled=config.torch_compile,
+            backend=config.compile_backend,
             mode=config.compile_mode,
+            fullgraph=config.compile_fullgraph,
+            dynamic=config.compile_dynamic,
+            require_cuda=config.compile_require_cuda,
             disable_on_windows=config.compile_disable_on_windows,
             suppress_errors=config.compile_suppress_errors,
+            fallback_to_eager=config.compile_fallback_to_eager,
+            warn_on_skip=config.compile_warn_on_skip,
         ),
     )
 
@@ -388,8 +466,9 @@ def save_config(config: TrainConfig, output_dir: Path) -> None:
 def sample_and_save(trainer: EDMTrainer, config: TrainConfig, step: int, samples_dir: Path) -> Path:
     samples_dir.mkdir(parents=True, exist_ok=True)
     generator = make_generator(config.sample_seed, trainer.device)
+    image_size = _square_image_size(config.image_size)
     samples = trainer.sample(
-        (config.sample_batch_size, 3, config.image_size, config.image_size),
+        (config.sample_batch_size, 3, image_size, image_size),
         use_ema=config.sample_use_ema,
         generator=generator,
         clamp=True,

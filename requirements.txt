@@ -3,3 +3,6 @@ pillow
 tqdm
 numba
 h5py
+PyYAML
+fastapi
+uvicorn[standard]
