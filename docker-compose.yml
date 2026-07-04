@@ -10,7 +10,7 @@ services:
         PYTORCH_PRE: "false"
     image: diffusion-toybox:cuda126
     working_dir: /workspace/DiffusionToybox
-    command: python main.py --web
+    command: python main.py web
     ports:
       - "8000:8000"
     volumes:

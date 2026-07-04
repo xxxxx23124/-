@@ -7,22 +7,22 @@ from typing import Any, Mapping
 
 import yaml
 
+from src.diffusion_toybox.config.models import (
+    DEFAULT_TRAIN_CONFIG_PATH,
+    PROJECT_ROOT,
+    SAVED_CONFIG_DIR,
+    TrainConfig,
+    load_train_config_data,
+    save_train_config,
+)
 from src.diffusion_toybox.config.schema import iter_field_keys
 
-
-PROJECT_ROOT = Path(__file__).resolve().parents[3]
-DEFAULT_TRAIN_CONFIG_PATH = PROJECT_ROOT / "configs" / "defaults" / "train.yaml"
-SAVED_CONFIG_DIR = PROJECT_ROOT / "configs" / "saved"
 
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 
 
 def load_yaml(path: str | Path) -> dict[str, Any]:
-    with Path(path).open("r", encoding="utf-8") as f:
-        data = yaml.safe_load(f) or {}
-    if not isinstance(data, dict):
-        raise TypeError(f"Config file must contain a mapping at the top level: {path}")
-    return data
+    return load_train_config_data(path)
 
 
 def write_yaml(path: str | Path, data: Mapping[str, Any]) -> Path:
@@ -34,7 +34,7 @@ def write_yaml(path: str | Path, data: Mapping[str, Any]) -> Path:
 
 
 def load_train_config_dict(path: str | Path | None = None) -> dict[str, Any]:
-    return load_yaml(path or DEFAULT_TRAIN_CONFIG_PATH)
+    return TrainConfig.from_file(path or DEFAULT_TRAIN_CONFIG_PATH).as_plain_dict()
 
 
 def flatten_train_config(config: Mapping[str, Any]) -> dict[str, Any]:
@@ -70,7 +70,7 @@ def save_named_config(name: str, config: Mapping[str, Any], directory: str | Pat
     filename = sanitize_config_name(name)
     if not filename.endswith((".yaml", ".yml")):
         filename = f"{filename}.yaml"
-    return write_yaml(directory / filename, config)
+    return save_train_config(directory / filename, TrainConfig.from_mapping(dict(config)))
 
 
 def list_saved_configs(directory: str | Path | None = None) -> list[dict[str, Any]]:

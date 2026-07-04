@@ -1,0 +1,37 @@
+from __future__ import annotations
+
+import unittest
+
+from pydantic import ValidationError
+
+from src.diffusion_toybox.config import TrainConfig, default_train_config
+from src.diffusion_toybox.config.schema import get_config_schema
+
+
+class ConfigTests(unittest.TestCase):
+    def test_default_config_round_trips_to_plain_dict(self) -> None:
+        config = default_train_config()
+        payload = config.as_plain_dict()
+        restored = TrainConfig.from_mapping(payload)
+        self.assertEqual(restored.effective_batch_size, config.effective_batch_size)
+        self.assertEqual(payload["data"]["image_size"], 128)
+
+    def test_rejects_resume_and_init_from_together(self) -> None:
+        payload = default_train_config().as_plain_dict()
+        payload["paths"]["resume"] = "runs/a/checkpoints/latest.pt"
+        payload["paths"]["init_from"] = "runs/b/checkpoints/latest.pt"
+        with self.assertRaises(ValidationError):
+            TrainConfig.from_mapping(payload)
+
+    def test_schema_is_grouped_from_pydantic_models(self) -> None:
+        schema = get_config_schema()
+        group_keys = [group["key"] for group in schema["groups"]]
+        self.assertIn("paths", group_keys)
+        self.assertIn("edm", group_keys)
+        data_group = next(group for group in schema["groups"] if group["key"] == "data")
+        field_keys = [field["key"] for field in data_group["fields"]]
+        self.assertIn("batch_size", field_keys)
+
+
+if __name__ == "__main__":
+    unittest.main()

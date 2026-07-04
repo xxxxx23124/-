@@ -16,3 +16,5 @@ outputs/
 checkpoints/
 wandb/
 .vscode/
+frontend/node_modules/
+frontend/dist/

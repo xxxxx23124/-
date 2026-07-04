@@ -1,6 +1,15 @@
 ARG CUDA_VERSION=12.6.3
 ARG UBUNTU_VERSION=24.04
-FROM nvidia/cuda:${CUDA_VERSION}-cudnn-devel-ubuntu${UBUNTU_VERSION}
+
+FROM node:22-bookworm AS frontend-build
+
+WORKDIR /workspace/frontend
+COPY frontend/package.json frontend/pnpm-lock.yaml ./
+RUN corepack enable && pnpm install --frozen-lockfile
+COPY frontend ./
+RUN pnpm run build
+
+FROM nvidia/cuda:${CUDA_VERSION}-cudnn-devel-ubuntu${UBUNTU_VERSION} AS runtime
 
 ARG PYTHON_VERSION=3.12
 ARG PYTORCH_INDEX_URL=https://download.pytorch.org/whl/cu126
@@ -39,5 +48,6 @@ RUN python${PYTHON_VERSION} -m venv /opt/venv \
 ENV PATH=/opt/venv/bin:${PATH}
 
 COPY . .
+COPY --from=frontend-build /workspace/frontend/dist ./frontend/dist
 
 CMD ["python", "docker/verify_cuda.py"]

@@ -1,0 +1,58 @@
+from __future__ import annotations
+
+import tempfile
+import gc
+import time
+import unittest
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from src.diffusion_toybox.config import default_train_config
+from src.diffusion_toybox.web.app import app
+from src.diffusion_toybox.web.runs import RunRecord, RunStore
+
+
+class WebTests(unittest.TestCase):
+    def test_config_api_returns_default_config(self) -> None:
+        client = TestClient(app)
+        response = client.get("/api/configs/default")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["data"]["batch_size"], 16)
+
+    def test_config_validation_reports_errors(self) -> None:
+        client = TestClient(app)
+        config = default_train_config().as_plain_dict()
+        config["data"]["batch_size"] = 0
+        response = client.post("/api/configs/validate", json={"config": config})
+        self.assertEqual(response.status_code, 422)
+
+    def test_run_store_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = RunStore(Path(tmp) / "runs.sqlite3")
+            record = RunRecord(
+                run_id="run_1",
+                status="running",
+                pid=123,
+                created_at=1.0,
+                updated_at=1.0,
+                output_dir=Path(tmp) / "run_1",
+                config_path=Path(tmp) / "run_1" / "config.yaml",
+                log_path=Path(tmp) / "run_1" / "train.log",
+                event_path=Path(tmp) / "run_1" / "events.jsonl",
+                config=default_train_config().as_plain_dict(),
+            )
+            store.upsert(record)
+            store.update_status("run_1", "finished", exit_code=0)
+            restored = store.get("run_1")
+            self.assertIsNotNone(restored)
+            self.assertEqual(restored.status, "finished")
+            self.assertEqual(store.list()[0].run_id, "run_1")
+            del restored
+            del store
+            gc.collect()
+            time.sleep(0.1)
+
+
+if __name__ == "__main__":
+    unittest.main()

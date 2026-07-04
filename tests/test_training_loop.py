@@ -1,0 +1,90 @@
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+import torch
+from torch.utils.data import DataLoader, TensorDataset
+
+from src.diffusion_toybox.config import TrainConfig, default_train_config
+from src.diffusion_toybox.diffusion.config import EDMConfig, TorchCompileConfig
+from src.diffusion_toybox.diffusion.trainer import EDMTrainer
+from src.diffusion_toybox.training.events import JsonlEventSink
+from src.diffusion_toybox.training.factory import create_scheduler
+from src.diffusion_toybox.training.loop import TrainingComponents, TrainingEngine, TrainingWorkspace
+
+
+class TinyDenoiser(torch.nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.net = torch.nn.Sequential(
+            torch.nn.Conv2d(3, 8, kernel_size=3, padding=1),
+            torch.nn.SiLU(),
+            torch.nn.Conv2d(8, 3, kernel_size=3, padding=1),
+        )
+
+    def forward(self, x: torch.Tensor, sigma: torch.Tensor) -> torch.Tensor:
+        return self.net(x)
+
+
+def tiny_config(output_dir: Path) -> TrainConfig:
+    payload = default_train_config().as_plain_dict()
+    payload["paths"]["output_dir"] = str(output_dir)
+    payload["data"]["image_size"] = 8
+    payload["data"]["total_steps"] = 2
+    payload["data"]["batch_size"] = 2
+    payload["data"]["gradient_accumulation_steps"] = 1
+    payload["optimizer"]["warmup_steps"] = 0
+    payload["runtime"]["device"] = "cpu"
+    payload["runtime"]["torch_compile"] = False
+    payload["runtime"]["channels_last"] = False
+    payload["outputs"]["log_every"] = 1
+    payload["outputs"]["sample_every"] = 0
+    payload["outputs"]["save_every"] = 0
+    payload["outputs"]["sample_at_step_zero"] = False
+    payload["outputs"]["save_at_end"] = False
+    payload["edm"]["ema_decay"] = None
+    return TrainConfig.from_mapping(payload)
+
+
+class TrainingLoopTests(unittest.TestCase):
+    def test_engine_runs_tiny_training_steps(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = tiny_config(Path(tmp) / "run")
+            workspace = TrainingWorkspace.from_config(config)
+            workspace.prepare(config)
+
+            images = torch.zeros(6, 3, 8, 8)
+            dataloader = DataLoader(TensorDataset(images), batch_size=2)
+            model = TinyDenoiser()
+            optimizer = torch.optim.AdamW(model.parameters(), lr=config.optimizer.lr)
+            edm_config = EDMConfig(
+                gradient_accumulation_steps=1,
+                ema_decay=None,
+                torch_compile=TorchCompileConfig(enabled=False),
+                channels_last=False,
+            )
+            trainer = EDMTrainer(model, optimizer, edm_config, device=torch.device("cpu"))
+            scheduler = create_scheduler(optimizer, config)
+            components = TrainingComponents(
+                dataloader=dataloader,
+                model=model,
+                optimizer=optimizer,
+                trainer=trainer,
+                scheduler=scheduler,
+                device=torch.device("cpu"),
+            )
+            events = JsonlEventSink(workspace.events_path, echo=False)
+            engine = TrainingEngine(config, workspace, components, events)
+            engine.run()
+
+            self.assertEqual(trainer.global_step, 2)
+            self.assertTrue(workspace.metrics_path.exists())
+            event_text = workspace.events_path.read_text(encoding="utf-8")
+            self.assertIn('"type": "metrics"', event_text)
+            self.assertIn('"type": "finished"', event_text)
+
+
+if __name__ == "__main__":
+    unittest.main()

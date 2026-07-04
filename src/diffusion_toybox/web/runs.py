@@ -1,0 +1,405 @@
+from __future__ import annotations
+
+import csv
+import json
+import os
+import signal
+import sqlite3
+import subprocess
+import sys
+import time
+from copy import deepcopy
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Mapping
+
+from src.diffusion_toybox.config import TrainConfig, save_train_config
+from src.diffusion_toybox.config.loader import PROJECT_ROOT
+
+
+RUNS_ROOT = PROJECT_ROOT / "runs"
+RUN_DB_PATH = RUNS_ROOT / "experiments.sqlite3"
+
+
+@dataclass
+class RunRecord:
+    run_id: str
+    status: str
+    created_at: float
+    updated_at: float
+    output_dir: Path
+    config_path: Path
+    log_path: Path
+    event_path: Path
+    config: dict[str, Any]
+    pid: int | None = None
+    exit_code: int | None = None
+    error: str | None = None
+
+
+def relative_path(path: Path) -> str:
+    try:
+        return str(path.resolve().relative_to(PROJECT_ROOT))
+    except ValueError:
+        return str(path)
+
+
+def resolve_project_path(path: str | Path) -> Path:
+    path = Path(path)
+    return path if path.is_absolute() else PROJECT_ROOT / path
+
+
+def read_tail(path: Path, max_bytes: int = 16_000) -> str:
+    if not path.exists():
+        return ""
+    size = path.stat().st_size
+    with path.open("rb") as f:
+        if size > max_bytes:
+            f.seek(size - max_bytes)
+        return f.read().decode("utf-8", errors="replace")
+
+
+def read_jsonl_tail(path: Path, limit: int = 200) -> list[dict[str, Any]]:
+    if not path.exists():
+        return []
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    events: list[dict[str, Any]] = []
+    for line in lines[-limit:]:
+        if not line.strip():
+            continue
+        try:
+            value = json.loads(line)
+        except json.JSONDecodeError:
+            value = {"type": "raw", "payload": {"line": line}}
+        if isinstance(value, dict):
+            events.append(value)
+    return events
+
+
+def latest_jsonl_record(path: Path) -> dict[str, Any] | None:
+    if not path.exists():
+        return None
+    last_line = ""
+    with path.open("r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            if line.strip():
+                last_line = line
+    if not last_line:
+        return None
+    try:
+        return json.loads(last_line)
+    except json.JSONDecodeError:
+        return {"raw": last_line.strip()}
+
+
+def latest_sample(output_dir: Path) -> Path | None:
+    samples_dir = output_dir / "samples"
+    if not samples_dir.exists():
+        return None
+    samples = sorted(samples_dir.glob("*.png"), key=lambda path: path.stat().st_mtime)
+    return samples[-1] if samples else None
+
+
+def artifact_items(output_dir: Path, kind: str) -> list[dict[str, Any]]:
+    if kind not in {"samples", "checkpoints"}:
+        return []
+    directory = output_dir / kind
+    if not directory.exists():
+        return []
+    if kind == "samples":
+        paths = sorted(directory.glob("*.png"), key=lambda path: path.stat().st_mtime, reverse=True)
+    else:
+        paths = sorted(directory.glob("*.pt"), key=lambda path: path.stat().st_mtime, reverse=True)
+    return [
+        {
+            "name": path.name,
+            "path": relative_path(path),
+            "size": path.stat().st_size,
+            "modified_at": path.stat().st_mtime,
+            "kind": kind,
+        }
+        for path in paths
+    ]
+
+
+class RunStore:
+    def __init__(self, db_path: str | Path = RUN_DB_PATH):
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_db()
+
+    def connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _init_db(self) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS runs (
+                    run_id TEXT PRIMARY KEY,
+                    status TEXT NOT NULL,
+                    pid INTEGER,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    output_dir TEXT NOT NULL,
+                    config_path TEXT NOT NULL,
+                    log_path TEXT NOT NULL,
+                    event_path TEXT NOT NULL,
+                    config_json TEXT NOT NULL,
+                    exit_code INTEGER,
+                    error TEXT
+                )
+                """
+            )
+
+    def upsert(self, record: RunRecord) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO runs (
+                    run_id, status, pid, created_at, updated_at, output_dir,
+                    config_path, log_path, event_path, config_json, exit_code, error
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(run_id) DO UPDATE SET
+                    status=excluded.status,
+                    pid=excluded.pid,
+                    updated_at=excluded.updated_at,
+                    output_dir=excluded.output_dir,
+                    config_path=excluded.config_path,
+                    log_path=excluded.log_path,
+                    event_path=excluded.event_path,
+                    config_json=excluded.config_json,
+                    exit_code=excluded.exit_code,
+                    error=excluded.error
+                """,
+                (
+                    record.run_id,
+                    record.status,
+                    record.pid,
+                    record.created_at,
+                    record.updated_at,
+                    str(record.output_dir),
+                    str(record.config_path),
+                    str(record.log_path),
+                    str(record.event_path),
+                    json.dumps(record.config, ensure_ascii=True, sort_keys=True),
+                    record.exit_code,
+                    record.error,
+                ),
+            )
+
+    def update_status(self, run_id: str, status: str, *, exit_code: int | None = None, error: str | None = None) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                "UPDATE runs SET status=?, exit_code=?, error=?, updated_at=? WHERE run_id=?",
+                (status, exit_code, error, time.time(), run_id),
+            )
+
+    def get(self, run_id: str) -> RunRecord | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
+        return None if row is None else self._row_to_record(row)
+
+    def list(self) -> list[RunRecord]:
+        with self.connect() as conn:
+            rows = conn.execute("SELECT * FROM runs ORDER BY created_at DESC").fetchall()
+        return [self._row_to_record(row) for row in rows]
+
+    def _row_to_record(self, row: sqlite3.Row) -> RunRecord:
+        return RunRecord(
+            run_id=row["run_id"],
+            status=row["status"],
+            pid=row["pid"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+            output_dir=Path(row["output_dir"]),
+            config_path=Path(row["config_path"]),
+            log_path=Path(row["log_path"]),
+            event_path=Path(row["event_path"]),
+            config=json.loads(row["config_json"]),
+            exit_code=row["exit_code"],
+            error=row["error"],
+        )
+
+
+def process_creationflags() -> int:
+    if os.name == "nt":
+        return subprocess.CREATE_NEW_PROCESS_GROUP
+    return 0
+
+
+def request_graceful_stop(process: subprocess.Popen[Any]) -> None:
+    try:
+        if os.name == "nt":
+            process.send_signal(signal.CTRL_BREAK_EVENT)
+        else:
+            process.send_signal(signal.SIGINT)
+    except Exception:
+        process.terminate()
+
+
+def pid_exists(pid: int | None) -> bool:
+    if pid is None:
+        return False
+    if os.name != "nt":
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return False
+        return True
+    try:
+        result = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except Exception:
+        return False
+    rows = list(csv.reader(result.stdout.splitlines()))
+    return any(row and row[1].strip('"') == str(pid) for row in rows if len(row) > 1)
+
+
+class RunManager:
+    def __init__(self, store: RunStore | None = None):
+        self.store = store or RunStore()
+        self.processes: dict[str, subprocess.Popen[Any]] = {}
+        self.recover_stale_running()
+
+    def recover_stale_running(self) -> None:
+        for record in self.store.list():
+            if record.status != "running":
+                continue
+            if pid_exists(record.pid):
+                self.store.update_status(record.run_id, "unknown", exit_code=None, error="Backend restarted while this run was active.")
+            else:
+                self.store.update_status(record.run_id, "interrupted", exit_code=None, error="Process was not running after backend restart.")
+
+    def launch(self, config_payload: Mapping[str, Any]) -> RunRecord:
+        run_id = f"{time.strftime('%Y%m%d_%H%M%S')}_{int((time.time() % 1) * 1000):03d}"
+        config_data = deepcopy(dict(config_payload))
+        config_data.setdefault("paths", {})
+        paths = config_data["paths"]
+        if not isinstance(paths, dict):
+            raise ValueError("Config group 'paths' must be an object.")
+
+        requested_output = paths.get("output_dir")
+        if not requested_output or requested_output == TrainConfig().paths.output_dir:
+            paths["output_dir"] = f"runs/{run_id}"
+
+        config = TrainConfig.from_mapping(config_data)
+        output_dir = resolve_project_path(config.paths.output_dir)
+        launch_dir = output_dir / "web"
+        launch_dir.mkdir(parents=True, exist_ok=True)
+        config_path = launch_dir / "launch_config.yaml"
+        log_path = launch_dir / "train.log"
+        event_path = output_dir / "events.jsonl"
+        save_train_config(config_path, config)
+
+        command = [sys.executable, "main.py", "train", str(config_path)]
+        env = os.environ.copy()
+        env["PYTHONUNBUFFERED"] = "1"
+        with log_path.open("ab", buffering=0) as log_file:
+            process = subprocess.Popen(
+                command,
+                cwd=PROJECT_ROOT,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                env=env,
+                creationflags=process_creationflags(),
+            )
+
+        now = time.time()
+        record = RunRecord(
+            run_id=run_id,
+            status="running",
+            pid=process.pid,
+            created_at=now,
+            updated_at=now,
+            output_dir=output_dir,
+            config_path=config_path,
+            log_path=log_path,
+            event_path=event_path,
+            config=config.as_plain_dict(),
+        )
+        self.processes[run_id] = process
+        self.store.upsert(record)
+        return self.refresh(record)
+
+    def refresh(self, record: RunRecord) -> RunRecord:
+        process = self.processes.get(record.run_id)
+        if process is None:
+            return record
+        return_code = process.poll()
+        if return_code is None:
+            return record
+        if record.status in {"running", "stopping"}:
+            if record.status == "stopping":
+                status = "stopped"
+                error = None
+            else:
+                status = "finished" if return_code == 0 else "failed"
+                error = None if return_code == 0 else f"Process exited with code {return_code}."
+            self.store.update_status(record.run_id, status, exit_code=return_code, error=error)
+            self.processes.pop(record.run_id, None)
+            updated = self.store.get(record.run_id)
+            return updated or record
+        return record
+
+    def get(self, run_id: str) -> RunRecord | None:
+        record = self.store.get(run_id)
+        if record is None:
+            return None
+        return self.refresh(record)
+
+    def list(self) -> list[RunRecord]:
+        return [self.refresh(record) for record in self.store.list()]
+
+    def stop(self, run_id: str) -> RunRecord | None:
+        record = self.store.get(run_id)
+        if record is None:
+            return None
+        process = self.processes.get(run_id)
+        if process is not None and process.poll() is None:
+            self.store.update_status(run_id, "stopping")
+            request_graceful_stop(process)
+        updated = self.store.get(run_id)
+        return self.refresh(updated or record)
+
+    def public_record(self, record: RunRecord) -> dict[str, Any]:
+        metrics = latest_jsonl_record(record.output_dir / "metrics.jsonl")
+        sample = latest_sample(record.output_dir)
+        return {
+            "run_id": record.run_id,
+            "status": record.status,
+            "pid": record.pid,
+            "exit_code": record.exit_code,
+            "error": record.error,
+            "created_at": record.created_at,
+            "updated_at": record.updated_at,
+            "output_dir": relative_path(record.output_dir),
+            "config_path": relative_path(record.config_path),
+            "log_path": relative_path(record.log_path),
+            "event_path": relative_path(record.event_path),
+            "config": record.config,
+            "latest_metrics": metrics,
+            "latest_sample": None if sample is None else relative_path(sample),
+            "log_tail": read_tail(record.log_path),
+            "artifacts": {
+                "samples": artifact_items(record.output_dir, "samples"),
+                "checkpoints": artifact_items(record.output_dir, "checkpoints"),
+            },
+        }
+
+    def artifact_path(self, run_id: str, kind: str, name: str) -> Path | None:
+        record = self.get(run_id)
+        if record is None or kind not in {"samples", "checkpoints"}:
+            return None
+        path = (record.output_dir / kind / name).resolve()
+        root = (record.output_dir / kind).resolve()
+        if root not in path.parents and path != root:
+            return None
+        return path if path.exists() and path.is_file() else None

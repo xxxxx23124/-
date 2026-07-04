@@ -4,5 +4,6 @@ tqdm
 numba
 h5py
 PyYAML
+pydantic
 fastapi
 uvicorn[standard]

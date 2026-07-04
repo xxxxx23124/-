@@ -1,0 +1,117 @@
+from __future__ import annotations
+
+from contextlib import nullcontext
+
+import torch
+import torch.nn as nn
+
+from src.diffusion_toybox.diffusion.config import EDMConfig
+from src.diffusion_toybox.diffusion.preconditioning import (
+    EDMPrecond,
+    as_edm_precond,
+    get_router_auxiliary_loss_enabled,
+    raw_model,
+    set_router_auxiliary_loss_enabled,
+)
+from src.diffusion_toybox.diffusion.tensors import randn
+
+
+def edm_sigma_schedule(
+    config: EDMConfig,
+    device: torch.device,
+    dtype: torch.dtype = torch.float32,
+    num_steps: int | None = None,
+) -> torch.Tensor:
+    num_steps = config.num_steps if num_steps is None else num_steps
+    if num_steps < 1:
+        raise ValueError("num_steps must be at least 1.")
+    ramp = torch.linspace(0, 1, num_steps, device=device, dtype=dtype)
+    min_inv_rho = config.sigma_min ** (1.0 / config.rho)
+    max_inv_rho = config.sigma_max ** (1.0 / config.rho)
+    sigmas = (max_inv_rho + ramp * (min_inv_rho - max_inv_rho)) ** config.rho
+    return torch.cat([sigmas, sigmas.new_zeros(1)])
+
+
+@torch.no_grad()
+def sample_edm(
+    model: nn.Module | EDMPrecond,
+    shape: tuple[int, int, int, int],
+    config: EDMConfig | None = None,
+    *,
+    device: torch.device | str | None = None,
+    generator: torch.Generator | None = None,
+    latents: torch.Tensor | None = None,
+    clamp: bool = False,
+    num_steps: int | None = None,
+) -> torch.Tensor:
+    precond_model = as_edm_precond(model)
+    config = config or (precond_model.config if precond_model is not None else EDMConfig())
+    config.validate()
+    if precond_model is not None:
+        precond_model.config = config
+        denoiser = model
+        state_module = precond_model
+    else:
+        denoiser = EDMPrecond(model, config)
+        state_module = denoiser
+    raw = raw_model(denoiser)
+    device = torch.device(device) if device is not None else next(raw.parameters()).device
+    dtype = torch.float32
+
+    was_training = raw.training
+    previous_router_enabled = get_router_auxiliary_loss_enabled(denoiser)
+    state_module.eval()
+    set_router_auxiliary_loss_enabled(denoiser, False)
+
+    try:
+        sigmas = edm_sigma_schedule(config, device=device, dtype=dtype, num_steps=num_steps)
+        if latents is None:
+            x = randn(shape, device=device, dtype=dtype, generator=generator) * sigmas[0]
+        else:
+            if tuple(latents.shape) != tuple(shape):
+                raise ValueError(f"latents shape must be {shape}, got {tuple(latents.shape)}.")
+            x = latents.to(device=device, dtype=dtype) * sigmas[0]
+
+        batch_size = shape[0]
+        for step_idx in range(sigmas.numel() - 1):
+            sigma_cur = sigmas[step_idx]
+            sigma_next = sigmas[step_idx + 1]
+            gamma = 0.0
+            if config.s_churn > 0 and config.s_min <= float(sigma_cur) <= config.s_max:
+                gamma = min(config.s_churn / max(sigmas.numel() - 1, 1), 2.0 ** 0.5 - 1.0)
+
+            sigma_hat = sigma_cur * (1.0 + gamma)
+            x_hat = x
+            if gamma > 0:
+                eps = randn(x.shape, device=device, dtype=dtype, generator=generator)
+                noise_scale = torch.sqrt(sigma_hat.square() - sigma_cur.square()) * config.s_noise
+                x_hat = x_hat + eps * noise_scale
+
+            sigma_hat_batch = sigma_hat.expand(batch_size)
+            denoised = denoiser(x_hat, sigma_hat_batch)
+            d_cur = (x_hat - denoised) / sigma_hat
+            x_euler = x_hat + (sigma_next - sigma_hat) * d_cur
+
+            if sigma_next > 0:
+                sigma_next_batch = sigma_next.expand(batch_size)
+                denoised_next = denoiser(x_euler, sigma_next_batch)
+                d_next = (x_euler - denoised_next) / sigma_next
+                x = x_hat + (sigma_next - sigma_hat) * (0.5 * d_cur + 0.5 * d_next)
+            else:
+                x = x_euler
+
+        if clamp:
+            x = x.clamp(-1.0, 1.0)
+        return x
+    finally:
+        state_module.train(was_training)
+        restore_router_enabled = config.use_router_auxiliary_loss
+        if previous_router_enabled is not None:
+            restore_router_enabled = previous_router_enabled
+        set_router_auxiliary_loss_enabled(denoiser, restore_router_enabled)
+
+
+def maybe_ema_context(ema, model: nn.Module, use_ema: bool):
+    if use_ema and ema is not None:
+        return ema.average_parameters(model)
+    return nullcontext()
