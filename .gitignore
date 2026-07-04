@@ -232,3 +232,4 @@ __marimo__/
 # Local acceleration caches
 /.cache
 /.triton
+/generated_fractals_sample
