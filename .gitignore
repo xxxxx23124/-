@@ -233,3 +233,4 @@ __marimo__/
 /.cache
 /.triton
 /generated_fractals_sample
+/configs/saved
