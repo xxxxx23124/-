@@ -19,6 +19,15 @@ class WebTests(unittest.TestCase):
         response = client.get("/api/configs/default")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["data"]["batch_size"], 16)
+        self.assertIs(response.json()["edm"]["use_router_auxiliary_loss"], True)
+
+    def test_config_schema_uses_yaml_defaults(self) -> None:
+        client = TestClient(app)
+        response = client.get("/api/configs/schema")
+        self.assertEqual(response.status_code, 200)
+        edm_group = next(group for group in response.json()["groups"] if group["key"] == "edm")
+        router_field = next(field for field in edm_group["fields"] if field["key"] == "use_router_auxiliary_loss")
+        self.assertIs(router_field["default"], True)
 
     def test_legacy_config_api_is_removed(self) -> None:
         client = TestClient(app)

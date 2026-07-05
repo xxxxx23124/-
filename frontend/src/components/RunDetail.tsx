@@ -77,9 +77,9 @@ export function RunDetail({
         </div>
       </div>
 
-      <div className={mode === "artifacts" ? "run-sections detail-grid" : "run-sections"}>
+      <div className={mode === "artifacts" ? "run-sections detail-grid" : "run-sections monitor-sections"}>
         {mode === "summary" && (
-          <section>
+          <section className="metric-section">
             <h3>
               <Gauge size={16} /> 指标
             </h3>
@@ -87,14 +87,14 @@ export function RunDetail({
           </section>
         )}
 
-        <section>
+        <section className="sample-section">
           <h3>
             <ImageIcon size={16} /> Sample
           </h3>
           <div className="sample-frame">{latestSampleSrc ? <img alt="Latest sample" src={latestSampleSrc} /> : <span>暂无 sample</span>}</div>
         </section>
 
-        <section>
+        <section className="artifact-section">
           <h3>
             <FileText size={16} /> 产物
           </h3>

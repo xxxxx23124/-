@@ -15,6 +15,16 @@ class ConfigTests(unittest.TestCase):
         restored = TrainConfig.from_mapping(payload)
         self.assertEqual(restored.effective_batch_size, config.effective_batch_size)
         self.assertEqual(payload["data"]["image_size"], 128)
+        self.assertIs(payload["edm"]["use_router_auxiliary_loss"], True)
+
+    def test_partial_config_inherits_yaml_defaults(self) -> None:
+        config = TrainConfig.from_mapping({"data": {"batch_size": 4}})
+        self.assertEqual(config.data.batch_size, 4)
+        self.assertIs(config.edm.use_router_auxiliary_loss, True)
+
+    def test_explicit_false_overrides_yaml_default(self) -> None:
+        config = TrainConfig.from_mapping({"edm": {"use_router_auxiliary_loss": False}})
+        self.assertIs(config.edm.use_router_auxiliary_loss, False)
 
     def test_rejects_resume_and_init_from_together(self) -> None:
         payload = default_train_config().as_plain_dict()

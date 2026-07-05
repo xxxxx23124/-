@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+from copy import deepcopy
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -261,19 +262,65 @@ class TrainConfig(ConfigBase):
         return int(height)
 
     @classmethod
-    def from_mapping(cls, config: dict[str, Any] | TrainConfig) -> TrainConfig:
+    def from_mapping(cls, config: Mapping[str, Any] | TrainConfig, *, merge_defaults: bool = True) -> TrainConfig:
         if isinstance(config, cls):
             return config
-        return cls.model_validate(config)
+        data = dict(config)
+        if merge_defaults:
+            data = merge_train_config_data(load_train_config_data(DEFAULT_TRAIN_CONFIG_PATH), data)
+        return cls.model_validate(data)
 
     @classmethod
     def from_file(cls, path: str | Path | None = None) -> TrainConfig:
-        return cls.from_mapping(load_train_config_data(path))
+        config_path = DEFAULT_TRAIN_CONFIG_PATH if path is None else Path(path)
+        data = load_train_config_data(config_path)
+        merge_defaults = not _same_path(config_path, DEFAULT_TRAIN_CONFIG_PATH)
+        if not merge_defaults:
+            assert_complete_default_config_data(data)
+        return cls.from_mapping(data, merge_defaults=merge_defaults)
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_TRAIN_CONFIG_PATH = PROJECT_ROOT / "configs" / "defaults" / "train.yaml"
 SAVED_CONFIG_DIR = PROJECT_ROOT / "configs" / "saved"
+
+
+def _same_path(left: str | Path, right: str | Path) -> bool:
+    return Path(left).resolve() == Path(right).resolve()
+
+
+def merge_train_config_data(defaults: Mapping[str, Any], overrides: Mapping[str, Any]) -> dict[str, Any]:
+    merged = deepcopy(dict(defaults))
+    for key, value in overrides.items():
+        base_value = merged.get(key)
+        if isinstance(base_value, Mapping) and isinstance(value, Mapping):
+            merged[key] = merge_train_config_data(base_value, value)
+        else:
+            merged[key] = deepcopy(value)
+    return merged
+
+
+def missing_default_config_keys(data: Mapping[str, Any]) -> list[str]:
+    missing: list[str] = []
+    for group_name, group_field in TrainConfig.model_fields.items():
+        if group_name not in data:
+            missing.append(group_name)
+            continue
+        group_data = data[group_name]
+        if not isinstance(group_data, Mapping):
+            continue
+        for field_name in group_field.annotation.model_fields:
+            if field_name not in group_data:
+                missing.append(f"{group_name}.{field_name}")
+    return missing
+
+
+def assert_complete_default_config_data(data: Mapping[str, Any]) -> None:
+    missing = missing_default_config_keys(data)
+    if missing:
+        preview = ", ".join(missing[:8])
+        suffix = "" if len(missing) <= 8 else f", ... ({len(missing)} total)"
+        raise ValueError(f"Default train config is missing required default keys: {preview}{suffix}")
 
 
 def load_train_config_data(path: str | Path | None = None) -> dict[str, Any]:
@@ -295,10 +342,13 @@ def save_train_config(path: str | Path, config: TrainConfig | dict[str, Any]) ->
 
 
 def default_train_config() -> TrainConfig:
-    return TrainConfig()
+    data = load_train_config_data(DEFAULT_TRAIN_CONFIG_PATH)
+    assert_complete_default_config_data(data)
+    return TrainConfig.from_mapping(data, merge_defaults=False)
 
 
 def train_config_schema() -> dict[str, Any]:
+    defaults = default_train_config().as_plain_dict()
     groups = []
     for group_key, title in (
         ("paths", "路径"),
@@ -330,7 +380,7 @@ def train_config_schema() -> dict[str, Any]:
                     "type": field_type,
                     "nullable": nullable,
                     "help": field_info.description or "",
-                    "default": getattr(default_train_config(), group_key).model_dump(mode="json")[field_key],
+                    "default": defaults[group_key][field_key],
                 }
             )
         groups.append({"key": group_key, "title": title, "fields": fields})

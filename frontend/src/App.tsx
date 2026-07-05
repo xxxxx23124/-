@@ -83,16 +83,18 @@ export function App() {
         {panel.message && <div className="message">{panel.message}</div>}
 
         {activeView === "run" && (
-          <div className="main-grid">
-            <ConfigView
-              schema={panel.schema}
-              config={panel.config}
-              activeGroup={activeGroup}
-              errors={panel.fieldErrors}
-              onActiveGroup={setActiveGroup}
-              onChange={panel.setConfig}
-            />
+          <div className="monitor-grid">
             <RunView run={panel.selectedRun} events={panel.events} onStop={panel.stopRun} stopping={panel.busy.stopping} />
+            <aside className="config-sidecar" aria-label="运行配置">
+              <ConfigView
+                schema={panel.schema}
+                config={panel.config}
+                activeGroup={activeGroup}
+                errors={panel.fieldErrors}
+                onActiveGroup={setActiveGroup}
+                onChange={panel.setConfig}
+              />
+            </aside>
           </div>
         )}
 

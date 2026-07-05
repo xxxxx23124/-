@@ -2,7 +2,7 @@
   color-scheme: light;
   font-family:
     Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  background: #eef2ef;
+  background: #f2f4f2;
   color: #18201d;
   font-synthesis: none;
   text-rendering: optimizeLegibility;
@@ -34,7 +34,7 @@ button:disabled {
 
 .app-shell {
   display: grid;
-  grid-template-columns: 280px minmax(0, 1fr);
+  grid-template-columns: 260px minmax(0, 1fr);
   min-height: 100vh;
 }
 
@@ -125,19 +125,20 @@ button:disabled {
 
 .workspace {
   display: grid;
-  gap: 14px;
+  gap: 12px;
   grid-template-rows: auto auto auto minmax(0, 1fr);
   min-width: 0;
-  padding: 18px;
+  padding: 16px;
 }
 
 .topbar {
   background: #fbfcf8;
   border: 1px solid #d7ded4;
   border-radius: 8px;
+  gap: 16px;
   justify-content: space-between;
   min-width: 0;
-  padding: 14px;
+  padding: 12px 14px;
 }
 
 .topbar h1 {
@@ -235,6 +236,53 @@ button:disabled {
   gap: 14px;
   grid-template-columns: minmax(420px, 1fr) minmax(380px, 0.9fr);
   min-width: 0;
+}
+
+.monitor-grid {
+  align-items: start;
+  display: grid;
+  gap: 14px;
+  grid-template-columns: minmax(540px, 1.35fr) minmax(340px, 0.72fr);
+  min-width: 0;
+}
+
+.config-sidecar {
+  align-self: start;
+  max-height: calc(100vh - 132px);
+  min-width: 0;
+  overflow: auto;
+  position: sticky;
+  scrollbar-gutter: stable;
+  top: 16px;
+}
+
+.config-sidecar .config-editor {
+  padding: 12px;
+}
+
+.config-sidecar .panel-heading {
+  align-items: stretch;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.config-sidecar .tabs {
+  flex-wrap: nowrap;
+  justify-content: flex-start;
+  overflow-x: auto;
+  padding-bottom: 2px;
+}
+
+.config-sidecar .tab {
+  flex: 0 0 auto;
+}
+
+.config-sidecar .field-grid {
+  grid-template-columns: 1fr;
+}
+
+.config-sidecar .field-help {
+  min-height: 0;
 }
 
 .panel {
@@ -342,6 +390,7 @@ button:disabled {
 
 .run-detail {
   align-self: start;
+  width: 100%;
 }
 
 .run-heading {
@@ -426,6 +475,23 @@ button:disabled {
   gap: 14px;
 }
 
+.monitor-sections {
+  align-items: start;
+  grid-template-columns: minmax(260px, 0.9fr) minmax(300px, 1.1fr);
+}
+
+.metric-section,
+.sample-section,
+.artifact-section,
+.log-section {
+  min-width: 0;
+}
+
+.monitor-sections .artifact-section,
+.monitor-sections .log-section {
+  grid-column: 1 / -1;
+}
+
 .detail-grid {
   grid-template-columns: minmax(260px, 0.9fr) minmax(260px, 0.7fr);
 }
@@ -448,7 +514,7 @@ button:disabled {
   border: 1px solid #d9e1db;
   border-radius: 8px;
   display: block;
-  height: 170px;
+  height: 210px;
   max-width: 100%;
   width: 100%;
 }
@@ -492,7 +558,7 @@ button:disabled {
   border-radius: 8px;
   display: flex;
   justify-content: center;
-  min-height: 220px;
+  min-height: 260px;
   overflow: hidden;
 }
 
@@ -545,6 +611,11 @@ button:disabled {
   white-space: pre-wrap;
 }
 
+.monitor-sections .log-tail {
+  max-height: 42vh;
+  min-height: 220px;
+}
+
 .loading {
   align-items: center;
   display: flex;
@@ -564,8 +635,16 @@ button:disabled {
 }
 
 @media (max-width: 1180px) {
-  .main-grid {
+  .main-grid,
+  .monitor-grid,
+  .monitor-sections {
     grid-template-columns: 1fr;
+  }
+
+  .config-sidecar {
+    max-height: none;
+    overflow: visible;
+    position: static;
   }
 
   .detail-grid {
