@@ -1,5 +1,4 @@
-from __future__ import annotations
-
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -81,9 +80,58 @@ class TrainingLoopTests(unittest.TestCase):
 
             self.assertEqual(trainer.global_step, 2)
             self.assertTrue(workspace.metrics_path.exists())
+            metric_records = [
+                json.loads(line)
+                for line in workspace.metrics_path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(metric_records[0]["step"], 1)
+            self.assertAlmostEqual(metric_records[0]["lr"], config.optimizer.lr)
+            self.assertLess(metric_records[0]["next_lr"], metric_records[0]["lr"])
             event_text = workspace.events_path.read_text(encoding="utf-8")
             self.assertIn('"type": "metrics"', event_text)
             self.assertIn('"type": "finished"', event_text)
+
+    def test_gradient_accumulation_counts_micro_batches(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = tiny_config(Path(tmp) / "run")
+            payload = config.as_plain_dict()
+            payload["data"]["gradient_accumulation_steps"] = 2
+            config = TrainConfig.from_mapping(payload)
+            workspace = TrainingWorkspace.from_config(config)
+            workspace.prepare(config)
+
+            images = torch.zeros(8, 3, 8, 8)
+            dataloader = DataLoader(TensorDataset(images), batch_size=2)
+            model = TinyDenoiser()
+            optimizer = torch.optim.AdamW(model.parameters(), lr=config.optimizer.lr)
+            edm_config = EDMConfig(
+                gradient_accumulation_steps=2,
+                ema_decay=None,
+                torch_compile=TorchCompileConfig(enabled=False),
+                channels_last=False,
+            )
+            trainer = EDMTrainer(model, optimizer, edm_config, device=torch.device("cpu"))
+            scheduler = create_scheduler(optimizer, config)
+            components = TrainingComponents(
+                dataloader=dataloader,
+                model=model,
+                optimizer=optimizer,
+                trainer=trainer,
+                scheduler=scheduler,
+                device=torch.device("cpu"),
+            )
+            events = JsonlEventSink(workspace.events_path, echo=False)
+            TrainingEngine(config, workspace, components, events).run()
+
+            self.assertEqual(trainer.global_step, 2)
+            self.assertEqual(trainer.micro_step, 4)
+            metric_records = [
+                json.loads(line)
+                for line in workspace.metrics_path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(metric_records[-1]["effective_batch_size"], 4)
 
 
 if __name__ == "__main__":

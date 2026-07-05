@@ -257,14 +257,15 @@ class TrainingEngine:
                 if not logs.get("optimizer_stepped", False):
                     continue
 
+                step_lr = float(self.components.optimizer.param_groups[0]["lr"])
                 self.components.scheduler.step()
                 step = trainer.global_step
-                current_lr = self.components.scheduler.get_last_lr()[0]
+                next_lr = float(self.components.scheduler.get_last_lr()[0])
                 progress.update(1)
                 progress.set_postfix(
                     {
                         "loss": f"{float(logs['loss']):.4f}",
-                        "lr": f"{current_lr:.2e}",
+                        "lr": f"{step_lr:.2e}",
                         "sigma": f"{float(logs['sigma_mean']):.2f}",
                     }
                 )
@@ -273,7 +274,8 @@ class TrainingEngine:
                     record: dict[str, Any] = {
                         "step": step,
                         "micro_step": logs.get("micro_step"),
-                        "lr": current_lr,
+                        "lr": step_lr,
+                        "next_lr": next_lr,
                         "effective_batch_size": self.config.effective_batch_size,
                     }
                     record.update(metrics.as_dict())

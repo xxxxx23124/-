@@ -126,6 +126,7 @@ button:disabled {
 .workspace {
   display: grid;
   gap: 14px;
+  grid-template-rows: auto auto auto minmax(0, 1fr);
   min-width: 0;
   padding: 18px;
 }
@@ -168,6 +169,30 @@ button:disabled {
 
 .toolbar input {
   width: 150px;
+}
+
+.view-tabs {
+  align-items: center;
+  display: flex;
+  gap: 8px;
+  min-width: 0;
+  overflow-x: auto;
+}
+
+.view-tab {
+  background: #fbfcf8;
+  border: 1px solid #cbd6cf;
+  border-radius: 8px;
+  color: #26342e;
+  min-height: 36px;
+  padding: 0 14px;
+  white-space: nowrap;
+}
+
+.view-tab.active {
+  background: #24362e;
+  border-color: #24362e;
+  color: #ffffff;
 }
 
 .icon-button,
@@ -401,6 +426,14 @@ button:disabled {
   gap: 14px;
 }
 
+.detail-grid {
+  grid-template-columns: minmax(260px, 0.9fr) minmax(260px, 0.7fr);
+}
+
+.detail-grid .log-section {
+  grid-column: 1 / -1;
+}
+
 .run-sections h3 {
   align-items: center;
   color: #28362f;
@@ -532,6 +565,10 @@ button:disabled {
 
 @media (max-width: 1180px) {
   .main-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .detail-grid {
     grid-template-columns: 1fr;
   }
 
