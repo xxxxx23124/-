@@ -142,6 +142,10 @@ class ModelConfig(ConfigBase):
     bottleneck_layers: int = Field(4, ge=1)
     bottleneck_heads: int = Field(8, ge=1)
     bottleneck_ffn_mult: float = Field(4.0, gt=0)
+    stage_transformer_blocks: int = Field(1, ge=0)
+    stage_transformer_ffn_mult: float = Field(2.0, gt=0)
+    use_qk_norm: bool = True
+    mp_residual: bool = True
     encoder_attn_levels: tuple[int, ...] = (2,)
     decoder_attn_levels: tuple[int, ...] = (0,)
     encoder_attn_heads: int = Field(4, ge=1)

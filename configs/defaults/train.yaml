@@ -69,6 +69,10 @@ model:
   bottleneck_layers: 4
   bottleneck_heads: 8
   bottleneck_ffn_mult: 4.0
+  stage_transformer_blocks: 1
+  stage_transformer_ffn_mult: 2.0
+  use_qk_norm: true
+  mp_residual: true
   encoder_attn_levels: [2]
   decoder_attn_levels: [0]
   encoder_attn_heads: 4

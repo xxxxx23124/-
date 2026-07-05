@@ -3,7 +3,6 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-import torch.nn.init as init
 from torch.utils.checkpoint import checkpoint
 
 from src.diffusion_toybox.config.loader import load_train_config_dict
@@ -53,6 +52,10 @@ class TransUNetConfig:
     bottleneck_layers: int = _MODEL_DEFAULTS["bottleneck_layers"]
     bottleneck_heads: int = _MODEL_DEFAULTS["bottleneck_heads"]
     bottleneck_ffn_mult: float = _MODEL_DEFAULTS["bottleneck_ffn_mult"]
+    stage_transformer_blocks: int = _MODEL_DEFAULTS["stage_transformer_blocks"]
+    stage_transformer_ffn_mult: float = _MODEL_DEFAULTS["stage_transformer_ffn_mult"]
+    use_qk_norm: bool = _MODEL_DEFAULTS["use_qk_norm"]
+    mp_residual: bool = _MODEL_DEFAULTS["mp_residual"]
     encoder_attn_levels: tuple[int, ...] = _tuple_default("encoder_attn_levels")
     decoder_attn_levels: tuple[int, ...] = _tuple_default("decoder_attn_levels")
     encoder_attn_heads: int = _MODEL_DEFAULTS["encoder_attn_heads"]
@@ -103,6 +106,15 @@ def _normalize_sigma_cond_conv_roles(roles) -> tuple[str, ...]:
     return normalized
 
 
+def _mp_residual_add(residual: torch.Tensor, update: torch.Tensor, gate: torch.Tensor, enabled: bool) -> torch.Tensor:
+    gated_update = update * gate
+    if not enabled:
+        return residual + gated_update
+
+    denom = torch.sqrt(1.0 + gate.square()).clamp_min(1e-6)
+    return (residual + gated_update) / denom
+
+
 class SigmaAgnosticConv2d(nn.Module):
     def __init__(self,
                  in_channels: int,
@@ -145,7 +157,9 @@ class Factory:
                  rope_base=_MODEL_DEFAULTS["rope_base"],
                  router_temperature=_MODEL_DEFAULTS["router_temperature"],
                  collect_router_auxiliary_loss=_EDM_DEFAULTS["use_router_auxiliary_loss"],
-                 sigma_cond_conv_roles=_tuple_default("sigma_cond_conv_roles"),):
+                 sigma_cond_conv_roles=_tuple_default("sigma_cond_conv_roles"),
+                 use_qk_norm=_MODEL_DEFAULTS["use_qk_norm"],
+                 mp_residual=_MODEL_DEFAULTS["mp_residual"],):
         self.sigma_emb_dim = sigma_emb_dim
         self.convolution_kernel_group = convolution_kernel_group
         self.attn_head_dim = attn_head_dim
@@ -153,6 +167,8 @@ class Factory:
         self.collect_router_auxiliary_loss = collect_router_auxiliary_loss
         self.sigma_cond_conv_roles = _normalize_sigma_cond_conv_roles(sigma_cond_conv_roles)
         self.sigma_cond_conv_role_set = set(self.sigma_cond_conv_roles)
+        self.use_qk_norm = bool(use_qk_norm)
+        self.mp_residual = bool(mp_residual)
         self.rope = RoPE2D(
             dim=self.attn_head_dim,
             height=rope_height,
@@ -177,6 +193,7 @@ class Factory:
                  groups=1,
                  bias=False,
                  role: str | None = None):
+        bias = False
         if self.uses_sigma_cond_conv(role):
             return self.get_condconv(
                 in_channels=in_channels,
@@ -199,6 +216,7 @@ class Factory:
         )
 
     def get_condconv(self, in_channels, out_channels, kernel_size, stride=1, padding=0, groups=1, bias=False):
+        bias = False
         return SigmaCondConv2d(
             in_channels=in_channels,
             out_channels=out_channels,
@@ -231,14 +249,16 @@ class Factory:
         return SelfAttention(
             channels=channels,
             num_heads=num_heads,
-            rope=self.rope
+            rope=self.rope,
+            use_qk_norm=self.use_qk_norm
         )
 
     def get_crossattn(self, channels, num_heads):
         return CrossAttention(
             channels=channels,
             num_heads=num_heads,
-            rope=self.rope
+            rope=self.rope,
+            use_qk_norm=self.use_qk_norm
         )
 
     def get_swiglu(self, channels, inner_channels):
@@ -345,9 +365,9 @@ class ResMLPBlock(nn.Module):
     def __init__(self, dim):
         super().__init__()
         self.net = nn.Sequential(
-            nn.Linear(dim, dim),
+            nn.Linear(dim, dim, bias=False),
             nn.SiLU(),
-            nn.Linear(dim, dim),
+            nn.Linear(dim, dim, bias=False),
         )
         self.act = nn.SiLU()
 
@@ -364,13 +384,13 @@ class SigmaEmbedding(nn.Module):
         super().__init__()
         self.fourier = GaussianFourierProjection(hidden_dim, scale=fourier_scale)
         self.input_proj = nn.Sequential(
-            nn.Linear(hidden_dim, hidden_dim),
+            nn.Linear(hidden_dim, hidden_dim, bias=False),
             nn.SiLU()
         )
         self.mapping = nn.ModuleList([
             ResMLPBlock(hidden_dim) for _ in range(num_layers)
         ])
-        self.out_proj = nn.Linear(hidden_dim, sigma_emb_dim)
+        self.out_proj = nn.Linear(hidden_dim, sigma_emb_dim, bias=False)
 
     def forward(self, sigma: torch.Tensor) -> torch.Tensor:
         if sigma.dtype == torch.long:
@@ -394,9 +414,9 @@ class Modulator(nn.Module):
         super().__init__()
         hidden_dim = max(64, in_channels // 4)
         self.net = nn.Sequential(
-            nn.Linear(in_channels, hidden_dim),
+            nn.Linear(in_channels, hidden_dim, bias=False),
             nn.SiLU(),
-            nn.Linear(hidden_dim, in_channels),
+            nn.Linear(hidden_dim, in_channels, bias=False),
         )
         self.act = nn.SiLU()
         self.to_out = nn.Linear(in_channels, out_channels, bias=False)
@@ -448,9 +468,9 @@ class ContentAwareModulator(nn.Module):
         self.to_k = nn.Linear(content_dim, self.hidden_dim, bias=False)
         self.to_v = nn.Linear(content_dim, self.hidden_dim, bias=False)
         self.mixer = nn.Sequential(
-            nn.Linear(self.hidden_dim, self.hidden_dim),
+            nn.Linear(self.hidden_dim, self.hidden_dim, bias=False),
             nn.SiLU(),
-            nn.Linear(self.hidden_dim, self.hidden_dim)
+            nn.Linear(self.hidden_dim, self.hidden_dim, bias=False)
         )
         self.to_out = nn.Linear(self.hidden_dim, out_channels, bias=False)
 
@@ -533,10 +553,7 @@ class SigmaCondConv2d(nn.Module):
             torch.randn(num_experts, out_channels, in_channels // groups, self.kernel_size, self.kernel_size)
         )
 
-        if bias:
-            self.bias = nn.Parameter(torch.randn(num_experts, out_channels))
-        else:
-            self.register_parameter('bias', None)
+        self.register_parameter('bias', None)
 
         self.router = CondConvRouter(in_channels, sigma_emb_dim, num_experts)
         ortho_mask = torch.ones(num_experts, num_experts) - torch.eye(num_experts)
@@ -551,10 +568,6 @@ class SigmaCondConv2d(nn.Module):
         std = math.sqrt(2.0 / fan_in)
 
         nn.init.normal_(self.weight, mean=0.0, std=std)
-
-        if self.bias is not None:
-            bound = 1 / math.sqrt(fan_in) if fan_in > 0 else 0
-            init.uniform_(self.bias, -bound, bound)
 
     def get_ortho_loss(self):
         w = self.weight
@@ -636,16 +649,18 @@ class SelfAttention(nn.Module):
     def __init__(self,
                  channels: int,
                  num_heads: int,
-                 rope: RoPE2D):
+                 rope: RoPE2D,
+                 use_qk_norm: bool = True):
         super().__init__()
         self.num_heads = num_heads
         head_dim = rope.dim
         self.head_dim = head_dim
-        self.scale = head_dim ** -0.5
         inner_dim = num_heads * head_dim
 
         self.to_qkv = nn.Linear(channels, inner_dim * 3, bias=False)
         self.to_out = nn.Linear(inner_dim, channels, bias=False)
+        self.q_norm = RMSNorm(head_dim) if use_qk_norm else None
+        self.k_norm = RMSNorm(head_dim) if use_qk_norm else None
 
         self.rope = rope
 
@@ -669,6 +684,9 @@ class SelfAttention(nn.Module):
         q = q.view(B, N, self.num_heads, self.head_dim).transpose(1, 2).contiguous()
         k = k.view(B, N, self.num_heads, self.head_dim).transpose(1, 2).contiguous()
         v = v.view(B, N, self.num_heads, self.head_dim).transpose(1, 2).contiguous()
+        if self.q_norm is not None and self.k_norm is not None:
+            q = self.q_norm(q)
+            k = self.k_norm(k)
         q, k = self.rope(q, k, height=height, width=width)
 
         out = F.scaled_dot_product_attention(q, k, v)
@@ -680,7 +698,8 @@ class CrossAttention(nn.Module):
     def __init__(self,
                  channels: int,
                  num_heads: int,
-                 rope: RoPE2D):
+                 rope: RoPE2D,
+                 use_qk_norm: bool = True):
         super().__init__()
         self.num_heads = num_heads
         head_dim = rope.dim
@@ -691,6 +710,8 @@ class CrossAttention(nn.Module):
         self.to_k = nn.Linear(channels, inner_dim, bias=False)
         self.to_v = nn.Linear(channels, inner_dim, bias=False)
         self.to_out = nn.Linear(inner_dim, channels, bias=False)
+        self.q_norm = RMSNorm(head_dim) if use_qk_norm else None
+        self.k_norm = RMSNorm(head_dim) if use_qk_norm else None
 
         self.rope = rope
         self._init_weights()
@@ -724,6 +745,9 @@ class CrossAttention(nn.Module):
         q = q.view(B, Nq, self.num_heads, self.head_dim).transpose(1, 2).contiguous()
         k = k.view(B, Nk, self.num_heads, self.head_dim).transpose(1, 2).contiguous()
         v = v.view(B, Nk, self.num_heads, self.head_dim).transpose(1, 2).contiguous()
+        if self.q_norm is not None and self.k_norm is not None:
+            q = self.q_norm(q)
+            k = self.k_norm(k)
         q, k = self.rope(q, k, height=height, width=width)
 
         out = F.scaled_dot_product_attention(q, k, v)
@@ -739,7 +763,7 @@ class SigmaFiLMSwiGLU(nn.Module):
         super().__init__()
         self.w_gate = nn.Linear(channels, inner_channels, bias=False)
         self.w_val = nn.Linear(channels, inner_channels, bias=False)
-        self.sigma_mod = Modulator(sigma_emb_dim, 4 * inner_channels)
+        self.sigma_mod = Modulator(sigma_emb_dim, 2 * inner_channels)
         self.w_out = nn.Linear(inner_channels, channels, bias=False)
 
         self.act = nn.SiLU()
@@ -747,9 +771,9 @@ class SigmaFiLMSwiGLU(nn.Module):
     def forward(self, x: torch.Tensor, sigma_emb: torch.Tensor) -> torch.Tensor:
         c_gate = self.w_gate(x)
         val = self.w_val(x)
-        gate_scale, gate_shift, val_scale, val_shift = self.sigma_mod(sigma_emb).unsqueeze(1).chunk(4, dim=-1)
-        gate = self.act(c_gate * (1 + gate_scale) + gate_shift)
-        val = val * (1 + val_scale) + val_shift
+        gate_scale, val_scale = self.sigma_mod(sigma_emb).unsqueeze(1).chunk(2, dim=-1)
+        gate = self.act(c_gate * (1 + gate_scale))
+        val = val * (1 + val_scale)
         out = self.w_out(gate * val)
         return out
 
@@ -781,10 +805,11 @@ class DualPathBlock(nn.Module):
 
         mid_channels = res_channels * dual_path_expansion_ratio
         self.conv3_up = factory.get_conv(in_channels=res_channels,
-                                         out_channels=mid_channels,
+                                         out_channels=mid_channels * 2,
                                          kernel_size=1,
                                          bias=False,
                                          role="dual_path_expand")
+        self.sigma_scale = Modulator(factory.sigma_emb_dim, mid_channels)
 
         self.act = factory.get_act()
 
@@ -802,13 +827,16 @@ class DualPathBlock(nn.Module):
         self.gamma_res = nn.Parameter(1e-6 * torch.ones(res_channels), requires_grad=True)
 
         self.gamma_dense = nn.Parameter(1e-2 * torch.ones(dense_inc), requires_grad=True)
+        self.mp_residual = factory.mp_residual
 
     def forward(self, x, sigma_emb) -> torch.Tensor:
         def main_path(x_in: torch.Tensor, sigma_emb: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
             out = self.conv1(x_in, sigma_emb)
             out = self.conv2(out, sigma_emb)
             out = self.conv3_up(out, sigma_emb)
-            out = self.act(out)
+            gate, val = out.chunk(2, dim=1)
+            out = self.act(gate) * val
+            out = out * (1 + self.sigma_scale(sigma_emb).view(sigma_emb.shape[0], -1, 1, 1))
             out_res = self.conv3_res(out, sigma_emb)
             out_dense = self.conv3_dense(out, sigma_emb)
             return out_res, out_dense
@@ -817,7 +845,12 @@ class DualPathBlock(nn.Module):
 
         prev_res = x[:, :self.res_channels, :, :]
         prev_dense = x[:, self.res_channels:, :, :]
-        residual = prev_res + new_res * self.gamma_res.view(1, -1, 1, 1)
+        residual = _mp_residual_add(
+            prev_res,
+            new_res,
+            self.gamma_res.view(1, -1, 1, 1),
+            self.mp_residual
+        )
         if prev_dense.size(1) > 0:
             dense = torch.cat((prev_dense, new_dense * self.gamma_dense.view(1, -1, 1, 1)), dim=1)
         else:
@@ -974,31 +1007,40 @@ class FeatureFusionBlock(nn.Module):
         return self.act(x)
 
 
-class SpatialSelfAttention(nn.Module):
+class SpatialTransformerStage(nn.Module):
     def __init__(self,
                  channels: int,
                  num_heads: int,
-                 factory: Factory, ):
+                 factory: Factory,
+                 num_blocks: int = 1,
+                 ffn_mult: float = 2.0,
+                 gradient_checkpointing: bool = False):
         super().__init__()
-        self.num_heads = num_heads
-        self.rms = factory.get_rms(
-            channels=channels,
-        )
-        self.attn = factory.get_selfattn(
-            channels=channels,
-            num_heads=num_heads,
-        )
-        self.layer_scale = nn.Parameter(1e-2 * torch.ones(channels), requires_grad=True)
+        self.gradient_checkpointing = bool(gradient_checkpointing)
+        self.blocks = nn.ModuleList([
+            TransformerBlock(
+                channels=channels,
+                factory=factory,
+                num_heads=num_heads,
+                ffn_mult=ffn_mult
+            )
+            for _ in range(num_blocks)
+        ])
 
     def forward(self, x: torch.Tensor, sigma_emb: torch.Tensor) -> torch.Tensor:
-        B, C, H, W = x.shape
+        if not self.blocks:
+            return x
 
-        residual = x
-        x_flat = x.flatten(2).transpose(1, 2).contiguous()  # (B, N, C)
-        x_norm = self.rms(x_flat)
-        out = self.attn(x_norm, height=H, width=W)
-        out = out.transpose(1, 2).reshape(B, C, H, W)
-        return residual + out * self.layer_scale.view(1, C, 1, 1)
+        def main_path(x_in: torch.Tensor, sigma_emb_in: torch.Tensor) -> torch.Tensor:
+            B, C, H, W = x_in.shape
+            tokens = x_in.flatten(2).transpose(1, 2).contiguous()
+            for block in self.blocks:
+                tokens = block(tokens, sigma_emb_in, height=H, width=W)
+            return tokens.transpose(1, 2).reshape(B, C, H, W)
+
+        if self.training and self.gradient_checkpointing:
+            return checkpoint(main_path, x, sigma_emb, use_reentrant=False)
+        return main_path(x, sigma_emb)
 
 
 class SigmaIdentity(nn.Module):
@@ -1016,7 +1058,9 @@ class AttentiveDualPathStage(nn.Module):
                  factory: Factory,
                  attn_heads: int | None = None,
                  gradient_checkpointing: bool = False,
-                 dual_path_expansion_ratio: int = 4):
+                 dual_path_expansion_ratio: int = 4,
+                 stage_transformer_blocks: int = 1,
+                 stage_transformer_ffn_mult: float = 2.0):
         super().__init__()
         self.stage = DualPathStage(
             in_channels=in_channels,
@@ -1030,8 +1074,15 @@ class AttentiveDualPathStage(nn.Module):
         )
         self.out_channels = self.stage.out_channels
         self.attn = (
-            SpatialSelfAttention(self.out_channels, attn_heads, factory)
-            if attn_heads is not None
+            SpatialTransformerStage(
+                channels=self.out_channels,
+                num_heads=attn_heads,
+                factory=factory,
+                num_blocks=stage_transformer_blocks,
+                ffn_mult=stage_transformer_ffn_mult,
+                gradient_checkpointing=gradient_checkpointing
+            )
+            if attn_heads is not None and stage_transformer_blocks > 0
             else SigmaIdentity()
         )
 
@@ -1053,12 +1104,14 @@ class TransformerBlock(nn.Module):
 
         self.attn = factory.get_selfattn(channels=channels, num_heads=num_heads)
         self.attn_scale = nn.Parameter(1e-2 * torch.ones(channels), requires_grad=True)
+        self.attn_sigma_scale = Modulator(factory.sigma_emb_dim, channels)
 
         self.rms2 = factory.get_rms(channels=channels)
 
-        inner_channels = int(channels * ffn_mult)
+        inner_channels = max(1, int(channels * ffn_mult))
         self.ffn = factory.get_swiglu(channels=channels, inner_channels=inner_channels)
         self.ffn_scale = nn.Parameter(1e-2 * torch.ones(channels), requires_grad=True)
+        self.mp_residual = factory.mp_residual
 
     def forward(self,
                 x: torch.Tensor,
@@ -1066,8 +1119,22 @@ class TransformerBlock(nn.Module):
                 height: int | None = None,
                 width: int | None = None) -> torch.Tensor:
 
-        x = x + self.attn(self.rms1(x), height=height, width=width) * self.attn_scale.view(1, 1, -1)
-        x = x + self.ffn(self.rms2(x), sigma_emb) * self.ffn_scale.view(1, 1, -1)
+        attn_out = self.attn(self.rms1(x), height=height, width=width)
+        attn_out = attn_out * (1 + self.attn_sigma_scale(sigma_emb).unsqueeze(1))
+        x = _mp_residual_add(
+            x,
+            attn_out,
+            self.attn_scale.view(1, 1, -1),
+            self.mp_residual
+        )
+
+        ffn_out = self.ffn(self.rms2(x), sigma_emb)
+        x = _mp_residual_add(
+            x,
+            ffn_out,
+            self.ffn_scale.view(1, 1, -1),
+            self.mp_residual
+        )
         return x
 
 
@@ -1075,8 +1142,7 @@ class CrossFusionBlock(nn.Module):
     def __init__(self,
                  channels: int,
                  num_heads: int,
-                 factory: Factory,
-                 gate_init_bias: float = -2.0):
+                 factory: Factory):
         super().__init__()
         self.q_norm = factory.get_rms(channels=channels)
         self.kv_norm = factory.get_rms(channels=channels)
@@ -1087,9 +1153,9 @@ class CrossFusionBlock(nn.Module):
             out_channels=channels,
             hidden_dim=max(64, channels // 4)
         )
-        self.gate_init_bias = gate_init_bias
         self.layer_scale = nn.Parameter(1e-2 * torch.ones(channels), requires_grad=True)
         self.query_mix = nn.Parameter(torch.zeros(channels), requires_grad=True)
+        self.mp_residual = factory.mp_residual
 
     def forward(self,
                 cnn_tokens: torch.Tensor,
@@ -1108,10 +1174,15 @@ class CrossFusionBlock(nn.Module):
         )
 
         cross_map = cross_tokens.transpose(1, 2).reshape(B, C, height, width)
-        gate = torch.sigmoid(self.gate(query_map, sigma_emb) + self.gate_init_bias)
+        gate = 0.5 + 0.5 * torch.tanh(self.gate(query_map, sigma_emb))
 
         state_map = state_tokens.transpose(1, 2).reshape(B, C, height, width)
-        state_map = state_map + gate.view(B, C, 1, 1) * self.layer_scale.view(1, C, 1, 1) * cross_map
+        state_map = _mp_residual_add(
+            state_map,
+            cross_map,
+            gate.view(B, C, 1, 1) * self.layer_scale.view(1, C, 1, 1),
+            self.mp_residual
+        )
         return state_map.flatten(2).transpose(1, 2).contiguous()
 
 
@@ -1170,6 +1241,7 @@ class BottleneckTransformerStage(nn.Module):
         )
 
         self.trans_scale = nn.Parameter(1e-2 * torch.ones(inner_channels), requires_grad=True)
+        self.mp_residual = factory.mp_residual
 
     def forward(self, x: torch.Tensor, sigma_emb: torch.Tensor) -> torch.Tensor:
         def main_path(x_in: torch.Tensor, sigma_emb_in: torch.Tensor) -> torch.Tensor:
@@ -1189,7 +1261,12 @@ class BottleneckTransformerStage(nn.Module):
                 )
 
             out = state_tokens.transpose(1, 2).reshape(B, C, H, W)
-            out = x_feat + self.trans_scale.view(1, C, 1, 1) * (out - x_feat)
+            out = _mp_residual_add(
+                x_feat,
+                out - x_feat,
+                self.trans_scale.view(1, C, 1, 1),
+                self.mp_residual
+            )
             out = self.proj_out(out, sigma_emb_in)
 
             return out
@@ -1269,7 +1346,9 @@ class DiffusionTransUNet(nn.Module):
             rope_base=c.rope_base,
             router_temperature=c.router_temperature,
             collect_router_auxiliary_loss=c.collect_router_auxiliary_loss,
-            sigma_cond_conv_roles=c.sigma_cond_conv_roles
+            sigma_cond_conv_roles=c.sigma_cond_conv_roles,
+            use_qk_norm=c.use_qk_norm,
+            mp_residual=c.mp_residual
         )
         self.sigma_embedding = factory.get_sigma_embedding(
             hidden_dim=c.sigma_hidden_dim,
@@ -1298,7 +1377,9 @@ class DiffusionTransUNet(nn.Module):
                 factory=factory,
                 attn_heads=attn_heads,
                 gradient_checkpointing=c.gradient_checkpointing,
-                dual_path_expansion_ratio=c.dual_path_expansion_ratio
+                dual_path_expansion_ratio=c.dual_path_expansion_ratio,
+                stage_transformer_blocks=c.stage_transformer_blocks,
+                stage_transformer_ffn_mult=c.stage_transformer_ffn_mult
             )
             self.encoder_stages.append(stage)
             current_channels = stage.out_channels
@@ -1346,7 +1427,9 @@ class DiffusionTransUNet(nn.Module):
                 factory=factory,
                 attn_heads=attn_heads,
                 gradient_checkpointing=c.gradient_checkpointing,
-                dual_path_expansion_ratio=c.dual_path_expansion_ratio
+                dual_path_expansion_ratio=c.dual_path_expansion_ratio,
+                stage_transformer_blocks=c.stage_transformer_blocks,
+                stage_transformer_ffn_mult=c.stage_transformer_ffn_mult
             )
             self.decoder_stages.append(stage)
             current_channels = stage.out_channels
@@ -1379,6 +1462,12 @@ class DiffusionTransUNet(nn.Module):
             raise ValueError("sigma_fourier_scale must be positive.")
         if c.bottleneck_ffn_mult <= 0:
             raise ValueError("bottleneck_ffn_mult must be positive.")
+        if not isinstance(c.stage_transformer_blocks, int) or isinstance(c.stage_transformer_blocks, bool):
+            raise ValueError("stage_transformer_blocks must be an integer.")
+        if c.stage_transformer_blocks < 0:
+            raise ValueError("stage_transformer_blocks must be non-negative.")
+        if c.stage_transformer_ffn_mult <= 0:
+            raise ValueError("stage_transformer_ffn_mult must be positive.")
         if not isinstance(c.dual_path_expansion_ratio, int) or isinstance(c.dual_path_expansion_ratio, bool):
             raise ValueError("dual_path_expansion_ratio must be an integer.")
         if c.dual_path_expansion_ratio <= 0:
