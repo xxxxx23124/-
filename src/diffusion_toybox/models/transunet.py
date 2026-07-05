@@ -1007,6 +1007,53 @@ class FeatureFusionBlock(nn.Module):
         return self.act(x)
 
 
+class TransformerBlock(nn.Module):
+    def __init__(self,
+                 channels: int,
+                 factory: Factory,
+                 num_heads: int = 8,
+                 ffn_mult: float = 4.0, ):
+        super().__init__()
+        self.num_heads = num_heads
+
+        self.rms1 = factory.get_rms(channels=channels)
+
+        self.attn = factory.get_selfattn(channels=channels, num_heads=num_heads)
+        self.attn_scale = nn.Parameter(1e-2 * torch.ones(channels), requires_grad=True)
+        self.attn_sigma_scale = Modulator(factory.sigma_emb_dim, channels)
+
+        self.rms2 = factory.get_rms(channels=channels)
+
+        inner_channels = max(1, int(channels * ffn_mult))
+        self.ffn = factory.get_swiglu(channels=channels, inner_channels=inner_channels)
+        self.ffn_scale = nn.Parameter(1e-2 * torch.ones(channels), requires_grad=True)
+        self.mp_residual = factory.mp_residual
+
+    def forward(self,
+                x: torch.Tensor,
+                sigma_emb: torch.Tensor,
+                height: int | None = None,
+                width: int | None = None) -> torch.Tensor:
+
+        attn_out = self.attn(self.rms1(x), height=height, width=width)
+        attn_out = attn_out * (1 + self.attn_sigma_scale(sigma_emb).unsqueeze(1))
+        x = _mp_residual_add(
+            x,
+            attn_out,
+            self.attn_scale.view(1, 1, -1),
+            self.mp_residual
+        )
+
+        ffn_out = self.ffn(self.rms2(x), sigma_emb)
+        x = _mp_residual_add(
+            x,
+            ffn_out,
+            self.ffn_scale.view(1, 1, -1),
+            self.mp_residual
+        )
+        return x
+
+
 class SpatialTransformerStage(nn.Module):
     def __init__(self,
                  channels: int,
@@ -1089,53 +1136,6 @@ class AttentiveDualPathStage(nn.Module):
     def forward(self, x: torch.Tensor, sigma_emb: torch.Tensor) -> torch.Tensor:
         x = self.stage(x, sigma_emb)
         return self.attn(x, sigma_emb)
-
-
-class TransformerBlock(nn.Module):
-    def __init__(self,
-                 channels: int,
-                 factory: Factory,
-                 num_heads: int = 8,
-                 ffn_mult: float = 4.0, ):
-        super().__init__()
-        self.num_heads = num_heads
-
-        self.rms1 = factory.get_rms(channels=channels)
-
-        self.attn = factory.get_selfattn(channels=channels, num_heads=num_heads)
-        self.attn_scale = nn.Parameter(1e-2 * torch.ones(channels), requires_grad=True)
-        self.attn_sigma_scale = Modulator(factory.sigma_emb_dim, channels)
-
-        self.rms2 = factory.get_rms(channels=channels)
-
-        inner_channels = max(1, int(channels * ffn_mult))
-        self.ffn = factory.get_swiglu(channels=channels, inner_channels=inner_channels)
-        self.ffn_scale = nn.Parameter(1e-2 * torch.ones(channels), requires_grad=True)
-        self.mp_residual = factory.mp_residual
-
-    def forward(self,
-                x: torch.Tensor,
-                sigma_emb: torch.Tensor,
-                height: int | None = None,
-                width: int | None = None) -> torch.Tensor:
-
-        attn_out = self.attn(self.rms1(x), height=height, width=width)
-        attn_out = attn_out * (1 + self.attn_sigma_scale(sigma_emb).unsqueeze(1))
-        x = _mp_residual_add(
-            x,
-            attn_out,
-            self.attn_scale.view(1, 1, -1),
-            self.mp_residual
-        )
-
-        ffn_out = self.ffn(self.rms2(x), sigma_emb)
-        x = _mp_residual_add(
-            x,
-            ffn_out,
-            self.ffn_scale.view(1, 1, -1),
-            self.mp_residual
-        )
-        return x
 
 
 class CrossFusionBlock(nn.Module):
