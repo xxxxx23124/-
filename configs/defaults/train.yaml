@@ -43,7 +43,7 @@ edm:
   clamp_training_sigmas: true
   ema_decay: 0.999
   use_ortho_auxiliary_loss: true
-  use_router_auxiliary_loss: false
+  use_router_auxiliary_loss: true
   image_key: null
   non_blocking_to_device: true
 
