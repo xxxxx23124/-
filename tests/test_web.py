@@ -33,6 +33,10 @@ class WebTests(unittest.TestCase):
         edm_group = next(group for group in response.json()["groups"] if group["key"] == "edm")
         router_field = next(field for field in edm_group["fields"] if field["key"] == "use_router_auxiliary_loss")
         self.assertIs(router_field["default"], True)
+        outputs_group = next(group for group in response.json()["groups"] if group["key"] == "outputs")
+        checkpoint_field = next(field for field in outputs_group["fields"] if field["key"] == "checkpoint_every")
+        self.assertEqual(checkpoint_field["default"], 1000)
+        self.assertIs(checkpoint_field["nullable"], True)
 
     def test_legacy_config_api_is_removed(self) -> None:
         client = TestClient(app)

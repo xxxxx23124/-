@@ -33,6 +33,16 @@ class TinyDenoiser(torch.nn.Module):
         return self.net(x)
 
 
+class RecordingSGD(torch.optim.SGD):
+    def __init__(self, params, **kwargs) -> None:
+        super().__init__(params, **kwargs)
+        self.stepped = False
+
+    def step(self, closure=None):
+        self.stepped = True
+        return super().step(closure)
+
+
 def tiny_config(output_dir: Path) -> TrainConfig:
     payload = default_train_config().as_plain_dict()
     payload["paths"]["output_dir"] = str(output_dir)
@@ -49,6 +59,31 @@ def tiny_config(output_dir: Path) -> TrainConfig:
     payload["outputs"]["sample_nrow"] = 1
     payload["edm"]["ema_decay"] = None
     return TrainConfig.from_mapping(payload)
+
+
+def tiny_components(config: TrainConfig) -> tuple[TrainingComponents, EDMTrainer]:
+    num_batches = config.data.total_steps * config.data.gradient_accumulation_steps + 2
+    images = torch.zeros(config.data.batch_size * num_batches, 3, config.image_size_square, config.image_size_square)
+    dataloader = DataLoader(TensorDataset(images), batch_size=config.data.batch_size)
+    model = TinyDenoiser()
+    optimizer = torch.optim.AdamW(model.parameters(), lr=config.optimizer.lr)
+    edm_config = EDMConfig(
+        gradient_accumulation_steps=config.data.gradient_accumulation_steps,
+        ema_decay=None,
+        torch_compile=TorchCompileConfig(enabled=False),
+        channels_last=False,
+    )
+    trainer = EDMTrainer(model, optimizer, edm_config, device=torch.device("cpu"))
+    scheduler = create_scheduler(optimizer, config)
+    components = TrainingComponents(
+        dataloader=dataloader,
+        model=model,
+        optimizer=optimizer,
+        trainer=trainer,
+        scheduler=scheduler,
+        device=torch.device("cpu"),
+    )
+    return components, trainer
 
 
 class TrainingLoopTests(unittest.TestCase):
@@ -140,6 +175,78 @@ class TrainingLoopTests(unittest.TestCase):
                 if line.strip()
             ]
             self.assertEqual(metric_records[-1]["effective_batch_size"], 4)
+
+    def test_trainer_rejects_nonfinite_gradients_before_optimizer_step(self) -> None:
+        model = TinyDenoiser()
+        optimizer = RecordingSGD(model.parameters(), lr=1.0e-3)
+        trainer = EDMTrainer(
+            model,
+            optimizer,
+            EDMConfig(
+                gradient_accumulation_steps=1,
+                max_grad_norm=1.0,
+                ema_decay=None,
+                torch_compile=TorchCompileConfig(enabled=False),
+                channels_last=False,
+            ),
+            device=torch.device("cpu"),
+        )
+
+        for param in model.parameters():
+            param.grad = torch.zeros_like(param)
+        first_param = next(model.parameters())
+        assert first_param.grad is not None
+        first_param.grad.flatten()[0] = float("nan")
+        trainer._accumulated_steps = 1
+
+        with self.assertRaisesRegex(FloatingPointError, "non-finite"):
+            trainer._step_optimizer()
+
+        self.assertFalse(optimizer.stepped)
+        self.assertEqual(trainer.global_step, 0)
+
+    def test_engine_saves_failed_checkpoint_on_unhandled_exception(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = tiny_config(Path(tmp) / "run")
+            workspace = TrainingWorkspace.from_config(config)
+            workspace.prepare(config)
+            components, trainer = tiny_components(config)
+            events = JsonlEventSink(workspace.events_path, echo=False)
+            engine = TrainingEngine(config, workspace, components, events)
+
+            with patch.object(trainer, "train_batch", side_effect=ValueError("boom")):
+                with self.assertRaisesRegex(ValueError, "boom"):
+                    engine.run()
+
+            self.assertTrue((workspace.checkpoints_dir / "latest.pt").exists())
+            self.assertTrue((workspace.checkpoints_dir / "failed_step_00000000.pt").exists())
+            event_text = workspace.events_path.read_text(encoding="utf-8")
+            self.assertIn('"type": "error"', event_text)
+            self.assertIn('"class": "ValueError"', event_text)
+            self.assertIn("failed_step_00000000.pt", event_text)
+
+    def test_periodic_checkpoints_keep_latest_periodic_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = tiny_config(Path(tmp) / "run")
+            payload = config.as_plain_dict()
+            payload["data"]["total_steps"] = 4
+            payload["outputs"]["checkpoint_every"] = 1
+            payload["outputs"]["checkpoint_keep_last"] = 2
+            config = TrainConfig.from_mapping(payload)
+            workspace = TrainingWorkspace.from_config(config)
+            workspace.prepare(config)
+            components, trainer = tiny_components(config)
+            events = JsonlEventSink(workspace.events_path, echo=False)
+
+            TrainingEngine(config, workspace, components, events).run()
+
+            self.assertEqual(trainer.global_step, 4)
+            periodic = sorted(path.name for path in workspace.checkpoints_dir.glob("checkpoint_step_*.pt"))
+            self.assertEqual(periodic, ["checkpoint_step_00000003.pt", "checkpoint_step_00000004.pt"])
+            self.assertTrue((workspace.checkpoints_dir / "latest.pt").exists())
+            self.assertTrue(any(workspace.checkpoints_dir.glob("final_step_*.pt")))
+            event_text = workspace.events_path.read_text(encoding="utf-8")
+            self.assertIn('"periodic": true', event_text)
 
     def test_control_commands_trigger_manual_outputs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

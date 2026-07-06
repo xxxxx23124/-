@@ -27,6 +27,8 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(payload["data"]["max_bad_sample_retries"], 8)
         self.assertIs(payload["edm"]["use_router_auxiliary_loss"], True)
         self.assertIs(payload["runtime"]["compile_fallback_to_eager"], False)
+        self.assertEqual(payload["outputs"]["checkpoint_every"], 1000)
+        self.assertEqual(payload["outputs"]["checkpoint_keep_last"], 3)
         self.assertNotIn("sample_every", payload["outputs"])
         self.assertNotIn("save_every", payload["outputs"])
 
@@ -76,6 +78,8 @@ class ConfigTests(unittest.TestCase):
         self.assertIn("batch_size", field_keys)
         outputs_group = next(group for group in schema["groups"] if group["key"] == "outputs")
         output_keys = [field["key"] for field in outputs_group["fields"]]
+        self.assertIn("checkpoint_every", output_keys)
+        self.assertIn("checkpoint_keep_last", output_keys)
         self.assertNotIn("sample_every", output_keys)
         self.assertNotIn("save_every", output_keys)
 

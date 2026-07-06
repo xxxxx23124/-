@@ -149,11 +149,21 @@ class TrainingCheckpointWriter:
         self.components = components
         self.config = config
 
-    def path_for(self, step: int, *, command_id: str | None = None, final: bool = False, interrupted: bool = False) -> Path:
+    def path_for(
+        self,
+        step: int,
+        *,
+        command_id: str | None = None,
+        final: bool = False,
+        interrupted: bool = False,
+        failed: bool = False,
+    ) -> Path:
         if final:
             return self.workspace.checkpoints_dir / f"final_step_{step:08d}.pt"
         if interrupted:
             return self.workspace.checkpoints_dir / f"interrupt_step_{step:08d}.pt"
+        if failed:
+            return self.workspace.checkpoints_dir / f"failed_step_{step:08d}.pt"
         suffix = f"_{safe_command_id(command_id)}" if command_id else ""
         return self.workspace.checkpoints_dir / f"checkpoint_step_{step:08d}{suffix}.pt"
 
@@ -164,9 +174,10 @@ class TrainingCheckpointWriter:
         command_id: str | None = None,
         final: bool = False,
         interrupted: bool = False,
+        failed: bool = False,
     ) -> tuple[Path, Path]:
         latest_path = self.workspace.checkpoints_dir / "latest.pt"
-        step_path = self.path_for(step, command_id=command_id, final=final, interrupted=interrupted)
+        step_path = self.path_for(step, command_id=command_id, final=final, interrupted=interrupted, failed=failed)
         save_training_checkpoint(
             latest_path,
             self.components.trainer,
@@ -182,6 +193,21 @@ class TrainingCheckpointWriter:
             self.config,
         )
         return latest_path, step_path
+
+    def prune_periodic_checkpoints(self) -> None:
+        keep_last = self.config.outputs.checkpoint_keep_last
+        if keep_last is None:
+            return
+
+        candidates: list[tuple[int, Path]] = []
+        for path in self.workspace.checkpoints_dir.glob("checkpoint_step_*.pt"):
+            marker = path.stem.removeprefix("checkpoint_step_")
+            if len(marker) == 8 and marker.isdigit():
+                candidates.append((int(marker), path))
+
+        candidates.sort(reverse=True)
+        for _, path in candidates[keep_last:]:
+            path.unlink(missing_ok=True)
 
 
 def cycle_dataloader(dataloader: DataLoader) -> Iterator[Any]:
@@ -337,8 +363,22 @@ class TrainingEngine:
             }
         self.events.emit("setup", payload, step=self.components.trainer.global_step)
 
-    def _checkpoint_path(self, step: int, *, command_id: str | None = None, final: bool = False, interrupted: bool = False) -> Path:
-        return self.checkpoints.path_for(step, command_id=command_id, final=final, interrupted=interrupted)
+    def _checkpoint_path(
+        self,
+        step: int,
+        *,
+        command_id: str | None = None,
+        final: bool = False,
+        interrupted: bool = False,
+        failed: bool = False,
+    ) -> Path:
+        return self.checkpoints.path_for(
+            step,
+            command_id=command_id,
+            final=final,
+            interrupted=interrupted,
+            failed=failed,
+        )
 
     def _save_checkpoint(
         self,
@@ -347,8 +387,22 @@ class TrainingEngine:
         command_id: str | None = None,
         final: bool = False,
         interrupted: bool = False,
+        failed: bool = False,
     ) -> tuple[Path, Path]:
-        return self.checkpoints.save(step, command_id=command_id, final=final, interrupted=interrupted)
+        return self.checkpoints.save(step, command_id=command_id, final=final, interrupted=interrupted, failed=failed)
+
+    def _handle_periodic_checkpoint(self, step: int) -> None:
+        checkpoint_every = self.config.outputs.checkpoint_every
+        if checkpoint_every is None or step % checkpoint_every != 0:
+            return
+
+        latest_path, step_path = self._save_checkpoint(step)
+        self.checkpoints.prune_periodic_checkpoints()
+        self.events.emit(
+            "checkpoint",
+            {"latest": str(latest_path), "path": str(step_path), "periodic": True},
+            step=step,
+        )
 
     def _handle_control_commands(self, step: int) -> None:
         for command in self.control_queue.read_new():
@@ -439,6 +493,7 @@ class TrainingEngine:
                     self.events.emit("metrics", record, step=step)
                     metrics.reset()
 
+                self._handle_periodic_checkpoint(step)
                 self._handle_control_commands(step)
         except KeyboardInterrupt:
             latest_path, interrupt_path = self._save_checkpoint(trainer.global_step, interrupted=True)
@@ -449,7 +504,15 @@ class TrainingEngine:
             )
             raise
         except Exception as exc:
-            self.events.emit("error", {"message": str(exc), "class": exc.__class__.__name__}, step=trainer.global_step)
+            payload = {"message": str(exc), "class": exc.__class__.__name__}
+            try:
+                latest_path, failed_path = self._save_checkpoint(trainer.global_step, failed=True)
+            except Exception as checkpoint_exc:
+                payload["checkpoint_error"] = f"{checkpoint_exc.__class__.__name__}: {checkpoint_exc}"
+            else:
+                payload["latest"] = str(latest_path)
+                payload["checkpoint"] = str(failed_path)
+            self.events.emit("error", payload, step=trainer.global_step)
             raise
         finally:
             progress.close()

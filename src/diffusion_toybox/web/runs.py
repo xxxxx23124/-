@@ -143,7 +143,7 @@ def latest_resume_checkpoint(output_dir: Path) -> Path | None:
     if latest.exists() and latest.is_file():
         return latest
     candidates: list[Path] = []
-    for pattern in ("interrupt_step_*.pt", "checkpoint_step_*.pt", "final_step_*.pt"):
+    for pattern in ("failed_step_*.pt", "interrupt_step_*.pt", "checkpoint_step_*.pt", "final_step_*.pt"):
         candidates.extend(checkpoints_dir.glob(pattern))
     candidates = [path for path in candidates if path.is_file()]
     return max(candidates, key=lambda path: path.stat().st_mtime) if candidates else None

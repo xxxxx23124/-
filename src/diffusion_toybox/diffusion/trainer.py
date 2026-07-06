@@ -144,10 +144,18 @@ class EDMTrainer:
         for param in self.model.parameters():
             if param.grad is not None:
                 param.grad.mul_(scale)
+        self._ensure_finite_gradients()
 
         grad_norm: float | None = None
         if self.config.max_grad_norm is not None:
-            grad_norm_tensor = torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.config.max_grad_norm)
+            try:
+                grad_norm_tensor = torch.nn.utils.clip_grad_norm_(
+                    self.model.parameters(),
+                    self.config.max_grad_norm,
+                    error_if_nonfinite=True,
+                )
+            except RuntimeError as exc:
+                raise FloatingPointError(f"Gradient norm must be finite before optimizer step: {exc}") from exc
             grad_norm = float(grad_norm_tensor.detach().cpu())
 
         self.optimizer.step()
@@ -157,6 +165,20 @@ class EDMTrainer:
         self.global_step += 1
         self._accumulated_steps = 0
         return grad_norm
+
+    def _ensure_finite_gradients(self) -> None:
+        for name, param in self.model.named_parameters():
+            grad = param.grad
+            if grad is None:
+                continue
+            finite = torch.isfinite(grad)
+            if bool(finite.all().item()):
+                continue
+            bad_count = int((~finite).sum().detach().cpu())
+            raise FloatingPointError(
+                "Gradient must contain only finite values before optimizer step: "
+                f"{name} has {bad_count}/{grad.numel()} non-finite values."
+            )
 
     def flush(self) -> dict[str, float | int | bool | None]:
         if self._accumulated_steps == 0:

@@ -106,6 +106,8 @@ runtime:
 
 outputs:
   log_every: 50
+  checkpoint_every: 1000
+  checkpoint_keep_last: 3
   sample_batch_size: 16
   sample_nrow: 4
   sample_use_ema: true

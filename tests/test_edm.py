@@ -43,6 +43,13 @@ class HugeDenoiser(torch.nn.Module):
         return torch.full_like(x, 1.0e20)
 
 
+class NonfiniteDenoiser(torch.nn.Module):
+    def forward(self, x: torch.Tensor, sigma: torch.Tensor) -> torch.Tensor:
+        out = torch.zeros_like(x)
+        out.flatten()[0] = float("nan")
+        return out
+
+
 class RecordingDenoiser(torch.nn.Module):
     def __init__(self, value: float = 2.0) -> None:
         super().__init__()
@@ -185,6 +192,13 @@ class EDMTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "denoiser output shape"):
             edm_loss(WrongShapeDenoiser(), images, config, sigmas=torch.ones(2), noise=torch.zeros_like(images))
+
+    def test_loss_reports_context_for_nonfinite_denoiser_output(self) -> None:
+        config = EDMConfig(torch_compile=TorchCompileConfig(enabled=False))
+        images = torch.zeros(2, 3, 2, 2)
+
+        with self.assertRaisesRegex(ValueError, "batch_shape=.*sigma_min=.*noisy_abs_max"):
+            edm_loss(NonfiniteDenoiser(), images, config, sigmas=torch.ones(2), noise=torch.zeros_like(images))
 
     def test_loss_rejects_nonfinite_scalar_loss(self) -> None:
         config = EDMConfig(torch_compile=TorchCompileConfig(enabled=False))

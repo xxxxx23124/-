@@ -226,6 +226,16 @@ class RuntimeConfig(ConfigBase):
 
 class OutputsConfig(ConfigBase):
     log_every: int = Field(50, ge=1)
+    checkpoint_every: int | None = Field(
+        1000,
+        ge=1,
+        description="Save a periodic training checkpoint every N optimizer steps; null disables periodic checkpoints.",
+    )
+    checkpoint_keep_last: int | None = Field(
+        3,
+        ge=1,
+        description="Number of periodic checkpoints to keep; null keeps all periodic checkpoints.",
+    )
     sample_batch_size: int = Field(16, ge=1)
     sample_nrow: int = Field(4, ge=1)
     sample_use_ema: bool = True

@@ -38,6 +38,30 @@ def sample_training_sigmas(
     return ensure_positive_sigma("training sigmas", sigmas)
 
 
+def _scalar_debug_value(tensor: torch.Tensor) -> float:
+    return float(tensor.detach().cpu())
+
+
+def _nonfinite_denoiser_message(
+    denoised: torch.Tensor,
+    images: torch.Tensor,
+    noisy_images: torch.Tensor,
+    sigmas: torch.Tensor,
+) -> str:
+    finite = torch.isfinite(denoised)
+    bad_count = int((~finite).sum().detach().cpu())
+    return (
+        "denoiser output must contain only finite values "
+        f"({bad_count}/{denoised.numel()} non-finite). "
+        f"batch_shape={tuple(images.shape)}, "
+        f"sigma_min={_scalar_debug_value(sigmas.min()):.6g}, "
+        f"sigma_mean={_scalar_debug_value(sigmas.mean()):.6g}, "
+        f"sigma_max={_scalar_debug_value(sigmas.max()):.6g}, "
+        f"image_abs_max={_scalar_debug_value(images.detach().abs().max()):.6g}, "
+        f"noisy_abs_max={_scalar_debug_value(noisy_images.detach().abs().max()):.6g}."
+    )
+
+
 def edm_loss(
     denoiser: nn.Module,
     images: torch.Tensor,
@@ -76,7 +100,8 @@ def edm_loss(
     if not torch.is_tensor(denoised):
         raise TypeError("denoiser output must be a Tensor.")
     ensure_same_shape("denoiser output", denoised, images, expected_name="images")
-    ensure_finite_tensor("denoiser output", denoised)
+    if not bool(torch.isfinite(denoised).all().item()):
+        raise ValueError(_nonfinite_denoiser_message(denoised, images, noisy_images, sigmas))
 
     sigma_data = torch.as_tensor(config.sigma_data, device=images.device, dtype=images.dtype)
     weight = (sigma_img.square() + sigma_data.square()) / (sigma_img * sigma_data).square()
