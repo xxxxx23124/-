@@ -233,7 +233,6 @@ __marimo__/
 /.cache
 /.triton
 /generated_fractals_sample
-/configs/saved
 
 # Frontend
 /frontend/node_modules
