@@ -88,6 +88,8 @@ python ../main.py web
 
 ## 训练输出
 
+默认 `configs/defaults/train.yaml` 构建的模型约为 173M 参数（当前精确值为 173,002,064）。这是面向 Docker/CUDA 训练的默认规模；如果在本机 CPU 或小显存 GPU 上做 smoke test，建议使用更小的临时配置。
+
 每个 run 的输出目录包括：
 
 - `config.yaml`：实际使用的配置快照。
@@ -129,6 +131,7 @@ pnpm run build
 
 ```bash
 docker compose run --rm diffusion-toybox python docker/verify_cuda.py
+docker compose run --rm diffusion-toybox python docker/verify_tiny_training.py
 ```
 
 如果 Docker 内的 `nvidia-smi` 或 `verify_cuda.py` 失败，需要先修宿主机 Docker/NVIDIA GPU 支持。

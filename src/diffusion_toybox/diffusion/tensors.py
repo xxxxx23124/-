@@ -1,10 +1,16 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import cast
 
 import torch
 import torch.nn as nn
+
+_torch_dynamo_is_compiling: Callable[[], bool] | None
+try:
+    from torch._dynamo import is_compiling as _torch_dynamo_is_compiling
+except Exception:
+    _torch_dynamo_is_compiling = None
 
 
 def append_dims(x: torch.Tensor, target_ndim: int) -> torch.Tensor:
@@ -27,6 +33,15 @@ def _is_positive_int(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
+def _is_dynamo_compiling() -> bool:
+    if _torch_dynamo_is_compiling is None:
+        return False
+    try:
+        return bool(_torch_dynamo_is_compiling())
+    except Exception:
+        return False
+
+
 def ensure_sample_shape(
     shape: Sequence[int] | torch.Size,
     *,
@@ -44,6 +59,8 @@ def ensure_sample_shape(
 
 
 def ensure_finite_tensor(name: str, tensor: torch.Tensor) -> torch.Tensor:
+    if _is_dynamo_compiling():
+        return tensor
     if not bool(torch.isfinite(tensor).all().item()):
         raise ValueError(f"{name} must contain only finite values.")
     return tensor
@@ -85,6 +102,8 @@ def ensure_same_shape(
 
 def ensure_positive_sigma(name: str, sigma: torch.Tensor) -> torch.Tensor:
     ensure_finite_tensor(name, sigma)
+    if _is_dynamo_compiling():
+        return sigma
     if not bool((sigma > 0).all().item()):
         raise ValueError(f"{name} values must be positive.")
     return sigma

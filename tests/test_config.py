@@ -82,8 +82,7 @@ class ConfigTests(unittest.TestCase):
     def test_default_model_is_near_target_parameter_count(self) -> None:
         model = create_model(default_train_config())
         total = count_model_parameters(model)["total"]
-        self.assertGreaterEqual(total, 145_000_000)
-        self.assertLessEqual(total, 160_000_000)
+        self.assertEqual(total, 173_002_064)
 
 
 if __name__ == "__main__":

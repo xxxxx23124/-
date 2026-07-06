@@ -13,6 +13,10 @@ from src.diffusion_toybox.diffusion.ema import EMAModel
 from src.diffusion_toybox.diffusion.losses import edm_loss
 from src.diffusion_toybox.diffusion.preconditioning import EDMPrecond
 from src.diffusion_toybox.diffusion.sampler import edm_sigma_schedule, sample_edm
+from src.diffusion_toybox.diffusion.tensors import (
+    ensure_finite_tensor,
+    ensure_positive_sigma,
+)
 
 
 class TinyDenoiser(torch.nn.Module):
@@ -127,6 +131,39 @@ class EDMTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "sigma"):
             edm_loss(DirectZeroDenoiser(), images, config, sigmas=torch.tensor([0.0, 1.0]), noise=noise)
+
+    def test_tensor_validation_still_rejects_bad_values_in_eager(self) -> None:
+        with self.assertRaisesRegex(ValueError, "finite"):
+            ensure_finite_tensor("bad tensor", torch.tensor([1.0, float("nan")]))
+        with self.assertRaisesRegex(ValueError, "positive"):
+            ensure_positive_sigma("bad sigma", torch.tensor([1.0, 0.0]))
+
+    def test_preconditioner_validation_does_not_graph_break_dynamo(self) -> None:
+        torch_dynamo = __import__("torch._dynamo", fromlist=["explain", "reset"])
+        explain = getattr(torch_dynamo, "explain", None)
+        if not callable(explain):
+            self.skipTest("torch._dynamo.explain is not available.")
+
+        reset = getattr(torch_dynamo, "reset", None)
+        if callable(reset):
+            reset()
+
+        config = EDMConfig(torch_compile=TorchCompileConfig(enabled=False))
+        model = EDMPrecond(DirectZeroDenoiser(), config)
+        x = torch.zeros(2, 3, 2, 2)
+        sigmas = torch.ones(2)
+
+        def forward(x_in: torch.Tensor, sigma_in: torch.Tensor) -> torch.Tensor:
+            return model(x_in, sigma_in)
+
+        try:
+            report = explain(forward)(x, sigmas)
+        finally:
+            if callable(reset):
+                reset()
+
+        self.assertEqual(getattr(report, "graph_break_count", None), 0)
+        self.assertEqual(getattr(report, "graph_count", None), 1)
 
     def test_loss_rejects_sigma_batch_length_mismatch(self) -> None:
         config = EDMConfig(torch_compile=TorchCompileConfig(enabled=False))

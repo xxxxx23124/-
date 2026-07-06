@@ -95,6 +95,34 @@ class TransUNetTests(unittest.TestCase):
         self.assertTrue(torch.isfinite(ortho_loss))
         self.assertTrue(torch.isfinite(router_loss))
 
+    def test_router_auxiliary_loss_survives_compile_backend_eager(self) -> None:
+        if not hasattr(torch, "compile"):
+            self.skipTest("torch.compile is not available.")
+
+        config = tiny_transunet_config(collect_router_auxiliary_loss=True)
+        config.gradient_checkpointing = False
+        model = DiffusionTransUNet(config=config)
+        model.train()
+
+        torch_dynamo = __import__("torch._dynamo", fromlist=["reset"])
+        reset = getattr(torch_dynamo, "reset", None)
+        if callable(reset):
+            reset()
+
+        try:
+            compiled = torch.compile(model, backend="eager", fullgraph=False)
+            x = torch.randn(2, 3, 8, 8)
+            sigma = torch.ones(2)
+            out = compiled(x, sigma)
+            router_loss = model.get_router_auxiliary_loss(balance_weight=1.0e-6, entropy_weight=1.0e-6)
+        finally:
+            if callable(reset):
+                reset()
+
+        self.assertEqual(tuple(out.shape), tuple(x.shape))
+        self.assertEqual(tuple(router_loss.shape), ())
+        self.assertTrue(torch.isfinite(router_loss))
+
     def test_structural_invariants_raise_explicit_errors(self) -> None:
         with self.assertRaisesRegex(ValueError, "dim must be 4"):
             RoPE2D(dim=6)
