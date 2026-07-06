@@ -124,12 +124,55 @@ def stop_run(run_id: str) -> dict[str, Any]:
     return run_manager.public_record(record)
 
 
+@app.post("/api/runs/{run_id}/sample")
+def sample_run(run_id: str) -> dict[str, Any]:
+    try:
+        record = run_manager.queue_control(run_id, "sample")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if record is None:
+        raise HTTPException(status_code=404, detail="Run not found.")
+    return run_manager.public_record(record)
+
+
+@app.post("/api/runs/{run_id}/checkpoint")
+def checkpoint_run(run_id: str) -> dict[str, Any]:
+    try:
+        record = run_manager.queue_control(run_id, "checkpoint")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if record is None:
+        raise HTTPException(status_code=404, detail="Run not found.")
+    return run_manager.public_record(record)
+
+
+@app.post("/api/runs/{run_id}/resume")
+def resume_run(run_id: str) -> dict[str, Any]:
+    try:
+        record = run_manager.resume(run_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except ValidationError as exc:
+        raise _validation_error(exc) from exc
+    if record is None:
+        raise HTTPException(status_code=404, detail="Run not found.")
+    return run_manager.public_record(record)
+
+
 @app.get("/api/runs/{run_id}/events")
 def get_run_events(run_id: str, limit: int = 200) -> list[dict[str, Any]]:
     record = run_manager.get(run_id)
     if record is None:
         raise HTTPException(status_code=404, detail="Run not found.")
     return read_jsonl_tail(record.event_path, limit=max(1, min(limit, 2_000)))
+
+
+@app.get("/api/runs/{run_id}/metrics")
+def get_run_metrics(run_id: str, limit: int = 5_000) -> list[dict[str, Any]]:
+    record = run_manager.get(run_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Run not found.")
+    return read_jsonl_tail(record.output_dir / "metrics.jsonl", limit=max(1, min(limit, 20_000)))
 
 
 @app.get("/api/runs/{run_id}/artifacts/{kind}/{name}")

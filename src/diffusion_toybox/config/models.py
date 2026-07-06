@@ -223,13 +223,9 @@ class RuntimeConfig(ConfigBase):
 
 class OutputsConfig(ConfigBase):
     log_every: int = Field(50, ge=1)
-    sample_every: int = Field(1_000, ge=0)
-    save_every: int = Field(4_000, ge=0)
-    sample_at_step_zero: bool = True
     sample_batch_size: int = Field(16, ge=1)
     sample_nrow: int = Field(4, ge=1)
     sample_use_ema: bool = True
-    save_at_end: bool = True
 
 
 class TrainConfig(ConfigBase):
@@ -357,7 +353,7 @@ def train_config_schema() -> dict[str, Any]:
         ("edm", "EDM 噪声和采样"),
         ("model", "模型结构"),
         ("runtime", "运行时"),
-        ("outputs", "日志、采样和 Checkpoint"),
+        ("outputs", "日志和手动采样"),
     ):
         group_model = TrainConfig.model_fields[group_key].annotation
         fields = []

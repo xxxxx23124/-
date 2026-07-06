@@ -68,6 +68,8 @@ export type RunRecord = {
   };
 };
 
+export type MetricRecord = Record<string, ConfigValue>;
+
 export type RunEvent = {
   time: number;
   type: string;

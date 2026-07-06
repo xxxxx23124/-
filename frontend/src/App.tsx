@@ -31,15 +31,6 @@ export function App() {
 
   return (
     <main className="app-shell">
-      <RunList
-        runs={panel.runs}
-        selectedRunId={panel.selectedRun?.run_id ?? null}
-        onSelect={(runId) => {
-          setActiveView("run");
-          void panel.selectRun(runId);
-        }}
-      />
-
       <section className="workspace">
         <header className="topbar">
           <div>
@@ -72,6 +63,15 @@ export function App() {
           </div>
         </header>
 
+        <RunList
+          runs={panel.runs}
+          selectedRunId={panel.selectedRun?.run_id ?? null}
+          onSelect={(runId) => {
+            setActiveView("run");
+            void panel.selectRun(runId);
+          }}
+        />
+
         <nav className="view-tabs" aria-label="工作区视图">
           {(Object.keys(VIEW_LABELS) as AppView[]).map((view) => (
             <button key={view} className={view === activeView ? "view-tab active" : "view-tab"} type="button" onClick={() => setActiveView(view)}>
@@ -84,7 +84,16 @@ export function App() {
 
         {activeView === "run" && (
           <div className="monitor-grid">
-            <RunView run={panel.selectedRun} events={panel.events} onStop={panel.stopRun} stopping={panel.busy.stopping} />
+            <RunView
+              run={panel.selectedRun}
+              events={panel.events}
+              metrics={panel.metrics}
+              onStop={panel.stopRun}
+              onSample={panel.sampleRun}
+              onCheckpoint={panel.checkpointRun}
+              onResume={panel.resumeRun}
+              busy={panel.busy}
+            />
             <aside className="config-sidecar" aria-label="运行配置">
               <ConfigView
                 schema={panel.schema}
@@ -110,7 +119,17 @@ export function App() {
         )}
 
         {activeView === "artifacts" && (
-          <RunView run={panel.selectedRun} events={panel.events} onStop={panel.stopRun} stopping={panel.busy.stopping} mode="artifacts" />
+          <RunView
+            run={panel.selectedRun}
+            events={panel.events}
+            metrics={panel.metrics}
+            onStop={panel.stopRun}
+            onSample={panel.sampleRun}
+            onCheckpoint={panel.checkpointRun}
+            onResume={panel.resumeRun}
+            busy={panel.busy}
+            mode="artifacts"
+          />
         )}
       </section>
     </main>

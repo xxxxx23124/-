@@ -8,6 +8,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import uuid
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
@@ -59,6 +60,28 @@ def read_tail(path: Path, max_bytes: int = 16_000) -> str:
         return f.read().decode("utf-8", errors="replace")
 
 
+def read_filtered_log_tail(path: Path, max_bytes: int = 16_000, limit: int = 80) -> str:
+    text = read_tail(path, max_bytes=max_bytes)
+    if not text:
+        return ""
+    lines: list[str] = []
+    for raw_line in text.replace("\r", "\n").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if "%|" in line or "it/s" in line or "optimizer steps" in line:
+            continue
+        try:
+            value = json.loads(line)
+        except json.JSONDecodeError:
+            lines.append(line)
+            continue
+        if isinstance(value, dict) and value.get("type") not in {"error", "control_error"}:
+            continue
+        lines.append(line)
+    return "\n".join(lines[-limit:])
+
+
 def read_jsonl_tail(path: Path, limit: int = 200) -> list[dict[str, Any]]:
     if not path.exists():
         return []
@@ -98,6 +121,18 @@ def latest_sample(output_dir: Path) -> Path | None:
         return None
     samples = sorted(samples_dir.glob("*.png"), key=lambda path: path.stat().st_mtime)
     return samples[-1] if samples else None
+
+
+def latest_resume_checkpoint(output_dir: Path) -> Path | None:
+    checkpoints_dir = output_dir / "checkpoints"
+    latest = checkpoints_dir / "latest.pt"
+    if latest.exists() and latest.is_file():
+        return latest
+    candidates: list[Path] = []
+    for pattern in ("interrupt_step_*.pt", "checkpoint_step_*.pt", "final_step_*.pt"):
+        candidates.extend(checkpoints_dir.glob(pattern))
+    candidates = [path for path in candidates if path.is_file()]
+    return max(candidates, key=lambda path: path.stat().st_mtime) if candidates else None
 
 
 def artifact_items(output_dir: Path, kind: str) -> list[dict[str, Any]]:
@@ -263,6 +298,33 @@ def pid_exists(pid: int | None) -> bool:
     return any(row and row[1].strip('"') == str(pid) for row in rows if len(row) > 1)
 
 
+def append_event(path: Path, event_type: str, payload: Mapping[str, Any] | None = None, *, step: int | None = None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    record: dict[str, Any] = {
+        "time": time.time(),
+        "type": event_type,
+        "payload": dict(payload or {}),
+    }
+    if step is not None:
+        record["step"] = step
+    with path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(record, ensure_ascii=True, sort_keys=True) + "\n")
+
+
+def append_control_command(path: Path, command_type: str) -> dict[str, Any]:
+    if command_type not in {"sample", "checkpoint"}:
+        raise ValueError(f"Unsupported control command: {command_type}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    command = {
+        "id": uuid.uuid4().hex[:12],
+        "time": time.time(),
+        "type": command_type,
+    }
+    with path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(command, ensure_ascii=True, sort_keys=True) + "\n")
+    return command
+
+
 class RunManager:
     def __init__(self, store: RunStore | None = None):
         self.store = store or RunStore()
@@ -277,6 +339,29 @@ class RunManager:
                 self.store.update_status(record.run_id, "unknown", exit_code=None, error="Backend restarted while this run was active.")
             else:
                 self.store.update_status(record.run_id, "interrupted", exit_code=None, error="Process was not running after backend restart.")
+
+    def _control_path(self, output_dir: Path) -> Path:
+        return output_dir / "control.jsonl"
+
+    def _reset_control_queue(self, output_dir: Path) -> None:
+        control_path = self._control_path(output_dir)
+        control_path.parent.mkdir(parents=True, exist_ok=True)
+        control_path.write_text("", encoding="utf-8")
+
+    def _spawn_training_process(self, config_path: Path, log_path: Path) -> subprocess.Popen[Any]:
+        command = [sys.executable, "main.py", "train", str(config_path)]
+        env = os.environ.copy()
+        env["PYTHONUNBUFFERED"] = "1"
+        env["DIFFUSION_TOYBOX_WEB_CONTROL"] = "1"
+        with log_path.open("ab", buffering=0) as log_file:
+            return subprocess.Popen(
+                command,
+                cwd=PROJECT_ROOT,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                env=env,
+                creationflags=process_creationflags(),
+            )
 
     def launch(self, config_payload: Mapping[str, Any]) -> RunRecord:
         run_id = f"{time.strftime('%Y%m%d_%H%M%S')}_{int((time.time() % 1) * 1000):03d}"
@@ -299,18 +384,8 @@ class RunManager:
         event_path = output_dir / "events.jsonl"
         save_train_config(config_path, config)
 
-        command = [sys.executable, "main.py", "train", str(config_path)]
-        env = os.environ.copy()
-        env["PYTHONUNBUFFERED"] = "1"
-        with log_path.open("ab", buffering=0) as log_file:
-            process = subprocess.Popen(
-                command,
-                cwd=PROJECT_ROOT,
-                stdout=log_file,
-                stderr=subprocess.STDOUT,
-                env=env,
-                creationflags=process_creationflags(),
-            )
+        self._reset_control_queue(output_dir)
+        process = self._spawn_training_process(config_path, log_path)
 
         now = time.time()
         record = RunRecord(
@@ -328,6 +403,62 @@ class RunManager:
         self.processes[run_id] = process
         self.store.upsert(record)
         return self.refresh(record)
+
+    def resume(self, run_id: str) -> RunRecord | None:
+        record = self.get(run_id)
+        if record is None:
+            return None
+        if record.status in {"running", "stopping"}:
+            raise ValueError("Run is already active.")
+        if record.status == "unknown":
+            raise ValueError("Run status is unknown; resolve the existing process before resuming.")
+
+        checkpoint = latest_resume_checkpoint(record.output_dir)
+        if checkpoint is None:
+            raise ValueError("No checkpoint is available to resume this run.")
+
+        config_data = deepcopy(record.config)
+        config_data.setdefault("paths", {})
+        paths = config_data["paths"]
+        if not isinstance(paths, dict):
+            raise ValueError("Config group 'paths' must be an object.")
+        paths["output_dir"] = relative_path(record.output_dir)
+        paths["resume"] = relative_path(checkpoint)
+        paths["init_from"] = None
+
+        config = TrainConfig.from_mapping(config_data)
+        launch_dir = record.output_dir / "web"
+        launch_dir.mkdir(parents=True, exist_ok=True)
+        config_path = launch_dir / "resume_config.yaml"
+        save_train_config(config_path, config)
+
+        self._reset_control_queue(record.output_dir)
+        process = self._spawn_training_process(config_path, record.log_path)
+
+        latest_metrics = latest_jsonl_record(record.output_dir / "metrics.jsonl")
+        resume_step = None
+        if isinstance(latest_metrics, dict) and isinstance(latest_metrics.get("step"), int):
+            resume_step = latest_metrics["step"]
+        append_event(record.event_path, "resume", {"checkpoint": str(checkpoint)}, step=resume_step)
+
+        now = time.time()
+        resumed = RunRecord(
+            run_id=record.run_id,
+            status="running",
+            pid=process.pid,
+            created_at=record.created_at,
+            updated_at=now,
+            output_dir=record.output_dir,
+            config_path=config_path,
+            log_path=record.log_path,
+            event_path=record.event_path,
+            config=config.as_plain_dict(),
+            exit_code=None,
+            error=None,
+        )
+        self.processes[run_id] = process
+        self.store.upsert(resumed)
+        return self.refresh(resumed)
 
     def refresh(self, record: RunRecord) -> RunRecord:
         process = self.processes.get(record.run_id)
@@ -369,6 +500,24 @@ class RunManager:
         updated = self.store.get(run_id)
         return self.refresh(updated or record)
 
+    def queue_control(self, run_id: str, command_type: str) -> RunRecord | None:
+        record = self.get(run_id)
+        if record is None:
+            return None
+        if record.status != "running":
+            raise ValueError("Run must be running to accept control commands.")
+        command = append_control_command(self._control_path(record.output_dir), command_type)
+        latest_metrics = latest_jsonl_record(record.output_dir / "metrics.jsonl")
+        step = latest_metrics.get("step") if isinstance(latest_metrics, dict) else None
+        step = step if isinstance(step, int) else None
+        append_event(
+            record.event_path,
+            "control",
+            {"command": command_type, "command_id": command["id"]},
+            step=step,
+        )
+        return self.get(run_id)
+
     def public_record(self, record: RunRecord) -> dict[str, Any]:
         metrics = latest_jsonl_record(record.output_dir / "metrics.jsonl")
         sample = latest_sample(record.output_dir)
@@ -387,7 +536,7 @@ class RunManager:
             "config": record.config,
             "latest_metrics": metrics,
             "latest_sample": None if sample is None else relative_path(sample),
-            "log_tail": read_tail(record.log_path),
+            "log_tail": read_filtered_log_tail(record.log_path),
             "artifacts": {
                 "samples": artifact_items(record.output_dir, "samples"),
                 "checkpoints": artifact_items(record.output_dir, "checkpoints"),

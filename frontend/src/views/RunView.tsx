@@ -1,18 +1,43 @@
-import type { RunEvent, RunRecord } from "../types";
+import type { MetricRecord, RunEvent, RunRecord } from "../types";
 import { RunDetail } from "../components/RunDetail";
 
 export function RunView({
   run,
   events,
+  metrics,
   onStop,
-  stopping,
+  onSample,
+  onCheckpoint,
+  onResume,
+  busy,
   mode,
 }: {
   run: RunRecord | null;
   events: RunEvent[];
+  metrics: MetricRecord[];
   onStop: () => void;
-  stopping: boolean;
+  onSample: () => void;
+  onCheckpoint: () => void;
+  onResume: () => void;
+  busy: {
+    stopping: boolean;
+    sampling: boolean;
+    checkpointing: boolean;
+    resuming: boolean;
+  };
   mode?: "summary" | "artifacts";
 }) {
-  return <RunDetail run={run} events={events} onStop={onStop} stopping={stopping} mode={mode} />;
+  return (
+    <RunDetail
+      run={run}
+      events={events}
+      metrics={metrics}
+      onStop={onStop}
+      onSample={onSample}
+      onCheckpoint={onCheckpoint}
+      onResume={onResume}
+      busy={busy}
+      mode={mode}
+    />
+  );
 }

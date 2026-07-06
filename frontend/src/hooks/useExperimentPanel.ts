@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { client } from "../api";
-import type { ConfigSchema, RunEvent, RunRecord, TrainConfig } from "../types";
+import type { ConfigSchema, MetricRecord, RunEvent, RunRecord, TrainConfig } from "../types";
 import { errorMessage, validationMap } from "../utils/errors";
 
 type BusyState = {
@@ -8,6 +8,9 @@ type BusyState = {
   saving: boolean;
   starting: boolean;
   stopping: boolean;
+  sampling: boolean;
+  checkpointing: boolean;
+  resuming: boolean;
 };
 
 export function useExperimentPanel() {
@@ -16,11 +19,20 @@ export function useExperimentPanel() {
   const [runs, setRuns] = useState<RunRecord[]>([]);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const [events, setEvents] = useState<RunEvent[]>([]);
+  const [metrics, setMetrics] = useState<MetricRecord[]>([]);
   const [saved, setSaved] = useState<Array<{ name: string; path: string }>>([]);
   const [configName, setConfigName] = useState("train_config");
   const [message, setMessage] = useState("");
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
-  const [busy, setBusy] = useState<BusyState>({ loading: true, saving: false, starting: false, stopping: false });
+  const [busy, setBusy] = useState<BusyState>({
+    loading: true,
+    saving: false,
+    starting: false,
+    stopping: false,
+    sampling: false,
+    checkpointing: false,
+    resuming: false,
+  });
 
   const selectedRun = useMemo(() => runs.find((run) => run.run_id === selectedRunId) ?? runs[0] ?? null, [runs, selectedRunId]);
 
@@ -30,7 +42,14 @@ export function useExperimentPanel() {
       setRuns(nextRuns);
       const nextSelected = runId ?? nextRuns[0]?.run_id ?? null;
       setSelectedRunId(nextSelected);
-      setEvents(nextSelected ? await client.events(nextSelected) : []);
+      if (nextSelected) {
+        const [nextEvents, nextMetrics] = await Promise.all([client.events(nextSelected, 400), client.metrics(nextSelected)]);
+        setEvents(nextEvents);
+        setMetrics(nextMetrics);
+      } else {
+        setEvents([]);
+        setMetrics([]);
+      }
     },
     [selectedRunId],
   );
@@ -50,7 +69,14 @@ export function useExperimentPanel() {
       setSaved(nextSaved);
       const runId = nextRuns[0]?.run_id ?? null;
       setSelectedRunId(runId);
-      setEvents(runId ? await client.events(runId) : []);
+      if (runId) {
+        const [nextEvents, nextMetrics] = await Promise.all([client.events(runId, 400), client.metrics(runId)]);
+        setEvents(nextEvents);
+        setMetrics(nextMetrics);
+      } else {
+        setEvents([]);
+        setMetrics([]);
+      }
     } catch (error) {
       setMessage(errorMessage(error));
     } finally {
@@ -151,6 +177,48 @@ export function useExperimentPanel() {
     }
   }
 
+  async function sampleRun() {
+    if (!selectedRun) return;
+    setBusy((state) => ({ ...state, sampling: true }));
+    try {
+      const result = await client.sampleRun(selectedRun.run_id);
+      await refreshRuns(result.run_id);
+      setMessage("已请求采样");
+    } catch (error) {
+      setMessage(errorMessage(error));
+    } finally {
+      setBusy((state) => ({ ...state, sampling: false }));
+    }
+  }
+
+  async function checkpointRun() {
+    if (!selectedRun) return;
+    setBusy((state) => ({ ...state, checkpointing: true }));
+    try {
+      const result = await client.checkpointRun(selectedRun.run_id);
+      await refreshRuns(result.run_id);
+      setMessage("已请求保存 checkpoint");
+    } catch (error) {
+      setMessage(errorMessage(error));
+    } finally {
+      setBusy((state) => ({ ...state, checkpointing: false }));
+    }
+  }
+
+  async function resumeRun() {
+    if (!selectedRun) return;
+    setBusy((state) => ({ ...state, resuming: true }));
+    try {
+      const result = await client.resumeRun(selectedRun.run_id);
+      await refreshRuns(result.run_id);
+      setMessage(`已恢复 ${result.run_id}`);
+    } catch (error) {
+      setMessage(errorMessage(error));
+    } finally {
+      setBusy((state) => ({ ...state, resuming: false }));
+    }
+  }
+
   async function selectRun(runId: string) {
     try {
       await refreshRuns(runId);
@@ -166,6 +234,7 @@ export function useExperimentPanel() {
     runs,
     selectedRun,
     events,
+    metrics,
     saved,
     configName,
     setConfigName,
@@ -180,5 +249,8 @@ export function useExperimentPanel() {
     validateCurrentConfig,
     startRun,
     stopRun,
+    sampleRun,
+    checkpointRun,
+    resumeRun,
   };
 }

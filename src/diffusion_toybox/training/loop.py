@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+import sys
 import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -40,6 +42,7 @@ class TrainingWorkspace:
     checkpoints_dir: Path
     metrics_path: Path
     events_path: Path
+    control_path: Path
 
     @classmethod
     def from_config(cls, config: TrainConfig) -> TrainingWorkspace:
@@ -50,11 +53,16 @@ class TrainingWorkspace:
             checkpoints_dir=output_dir / "checkpoints",
             metrics_path=output_dir / "metrics.jsonl",
             events_path=output_dir / "events.jsonl",
+            control_path=output_dir / "control.jsonl",
         )
 
-    def prepare(self, config: TrainConfig) -> None:
+    def prepare(self, config: TrainConfig, *, reset_control: bool = True) -> None:
         self.output_dir.mkdir(parents=True, exist_ok=True)
         save_train_config(self.output_dir / "config.yaml", config)
+        if reset_control:
+            self.control_path.write_text("", encoding="utf-8")
+        else:
+            self.control_path.touch(exist_ok=True)
 
 
 @dataclass
@@ -84,8 +92,21 @@ def synchronize_if_cuda(device: torch.device) -> None:
         torch.cuda.synchronize(device)
 
 
+def safe_command_id(value: Any) -> str:
+    text = str(value or "manual")
+    safe = "".join(ch for ch in text if ch.isalnum() or ch in {"-", "_"})
+    return (safe or "manual")[:32]
+
+
 @torch.no_grad()
-def sample_and_save(trainer: EDMTrainer, config: TrainConfig, step: int, samples_dir: Path) -> Path:
+def sample_and_save(
+    trainer: EDMTrainer,
+    config: TrainConfig,
+    step: int,
+    samples_dir: Path,
+    *,
+    command_id: str | None = None,
+) -> Path:
     samples_dir.mkdir(parents=True, exist_ok=True)
     generator = make_generator(config.runtime.sample_seed, trainer.device)
     image_size = config.image_size_square
@@ -97,7 +118,8 @@ def sample_and_save(trainer: EDMTrainer, config: TrainConfig, step: int, samples
     )
     images = (samples.float().cpu() + 1.0) * 0.5
     images = images.clamp(0.0, 1.0)
-    path = samples_dir / f"sample_step_{step:08d}.png"
+    suffix = f"_{safe_command_id(command_id)}" if command_id else ""
+    path = samples_dir / f"sample_step_{step:08d}{suffix}.png"
     save_image(images, path, nrow=min(config.outputs.sample_nrow, config.outputs.sample_batch_size))
     return path
 
@@ -179,6 +201,7 @@ class TrainingEngine:
         self.workspace = workspace
         self.components = components
         self.events = events
+        self._control_offset = 0
 
     def _emit_setup(self) -> None:
         counts = count_model_parameters(self.components.model)
@@ -202,20 +225,75 @@ class TrainingEngine:
             }
         self.events.emit("setup", payload, step=self.components.trainer.global_step)
 
-    def _maybe_sample(self, step: int) -> None:
-        if self.config.outputs.sample_every <= 0 or step % self.config.outputs.sample_every != 0:
-            return
-        path = sample_and_save(self.components.trainer, self.config, step, self.workspace.samples_dir)
-        self.events.emit("sample", {"path": str(path)}, step=step)
+    def _checkpoint_path(self, step: int, *, command_id: str | None = None, final: bool = False, interrupted: bool = False) -> Path:
+        if final:
+            return self.workspace.checkpoints_dir / f"final_step_{step:08d}.pt"
+        if interrupted:
+            return self.workspace.checkpoints_dir / f"interrupt_step_{step:08d}.pt"
+        suffix = f"_{safe_command_id(command_id)}" if command_id else ""
+        return self.workspace.checkpoints_dir / f"checkpoint_step_{step:08d}{suffix}.pt"
 
-    def _maybe_checkpoint(self, step: int) -> None:
-        if self.config.outputs.save_every <= 0 or step % self.config.outputs.save_every != 0:
-            return
+    def _save_checkpoint(
+        self,
+        step: int,
+        *,
+        command_id: str | None = None,
+        final: bool = False,
+        interrupted: bool = False,
+    ) -> tuple[Path, Path]:
         latest_path = self.workspace.checkpoints_dir / "latest.pt"
-        step_path = self.workspace.checkpoints_dir / f"checkpoint_step_{step:08d}.pt"
+        step_path = self._checkpoint_path(step, command_id=command_id, final=final, interrupted=interrupted)
         save_training_checkpoint(latest_path, self.components.trainer, self.components.optimizer, self.components.scheduler, self.config)
         save_training_checkpoint(step_path, self.components.trainer, self.components.optimizer, self.components.scheduler, self.config)
-        self.events.emit("checkpoint", {"latest": str(latest_path), "path": str(step_path)}, step=step)
+        return latest_path, step_path
+
+    def _read_control_commands(self) -> list[dict[str, Any]]:
+        path = self.workspace.control_path
+        if not path.exists():
+            return []
+        if path.stat().st_size < self._control_offset:
+            self._control_offset = 0
+        commands: list[dict[str, Any]] = []
+        with path.open("r", encoding="utf-8", errors="replace") as f:
+            f.seek(self._control_offset)
+            lines = f.readlines()
+            self._control_offset = f.tell()
+        for line in lines:
+            if not line.strip():
+                continue
+            try:
+                value = json.loads(line)
+            except json.JSONDecodeError as exc:
+                self.events.emit("control_error", {"message": str(exc), "line": line.strip()})
+                continue
+            if not isinstance(value, dict):
+                self.events.emit("control_error", {"message": "Control command must be an object."})
+                continue
+            commands.append(value)
+        return commands
+
+    def _handle_control_commands(self, step: int) -> None:
+        for command in self._read_control_commands():
+            command_type = str(command.get("type") or "")
+            command_id = safe_command_id(command.get("id"))
+            if command_type == "sample":
+                path = sample_and_save(
+                    self.components.trainer,
+                    self.config,
+                    step,
+                    self.workspace.samples_dir,
+                    command_id=command_id,
+                )
+                self.events.emit("sample", {"path": str(path), "manual": True, "command_id": command_id}, step=step)
+            elif command_type == "checkpoint":
+                latest_path, step_path = self._save_checkpoint(step, command_id=command_id)
+                self.events.emit(
+                    "checkpoint",
+                    {"latest": str(latest_path), "path": str(step_path), "manual": True, "command_id": command_id},
+                    step=step,
+                )
+            else:
+                self.events.emit("control_error", {"message": f"Unknown control command: {command_type}", "command": command})
 
     def run(self) -> EDMTrainer:
         trainer = self.components.trainer
@@ -225,15 +303,13 @@ class TrainingEngine:
         data_iter = cycle_dataloader(self.components.dataloader)
 
         self._emit_setup()
-        if trainer.global_step == 0 and self.config.outputs.sample_at_step_zero:
-            path = sample_and_save(trainer, self.config, 0, self.workspace.samples_dir)
-            self.events.emit("sample", {"path": str(path), "initial": True}, step=0)
 
         progress = tqdm(
             total=self.config.data.total_steps,
             initial=trainer.global_step,
             desc="optimizer steps",
             dynamic_ncols=True,
+            disable=not sys.stderr.isatty(),
         )
         try:
             while trainer.global_step < self.config.data.total_steps:
@@ -283,12 +359,14 @@ class TrainingEngine:
                     self.events.emit("metrics", record, step=step)
                     metrics.reset()
 
-                self._maybe_sample(step)
-                self._maybe_checkpoint(step)
+                self._handle_control_commands(step)
         except KeyboardInterrupt:
-            interrupt_path = self.workspace.checkpoints_dir / f"interrupt_step_{trainer.global_step:08d}.pt"
-            save_training_checkpoint(interrupt_path, trainer, self.components.optimizer, self.components.scheduler, self.config)
-            self.events.emit("interrupted", {"checkpoint": str(interrupt_path)}, step=trainer.global_step)
+            latest_path, interrupt_path = self._save_checkpoint(trainer.global_step, interrupted=True)
+            self.events.emit(
+                "interrupted",
+                {"latest": str(latest_path), "checkpoint": str(interrupt_path)},
+                step=trainer.global_step,
+            )
             raise
         except Exception as exc:
             self.events.emit("error", {"message": str(exc), "class": exc.__class__.__name__}, step=trainer.global_step)
@@ -296,12 +374,8 @@ class TrainingEngine:
         finally:
             progress.close()
 
-        if self.config.outputs.save_at_end:
-            latest_path = self.workspace.checkpoints_dir / "latest.pt"
-            final_path = self.workspace.checkpoints_dir / f"final_step_{trainer.global_step:08d}.pt"
-            save_training_checkpoint(latest_path, trainer, self.components.optimizer, self.components.scheduler, self.config)
-            save_training_checkpoint(final_path, trainer, self.components.optimizer, self.components.scheduler, self.config)
-            self.events.emit("checkpoint", {"latest": str(latest_path), "path": str(final_path), "final": True}, step=trainer.global_step)
+        latest_path, final_path = self._save_checkpoint(trainer.global_step, final=True)
+        self.events.emit("checkpoint", {"latest": str(latest_path), "path": str(final_path), "final": True}, step=trainer.global_step)
 
         self.events.emit("finished", {"step": trainer.global_step}, step=trainer.global_step)
         return trainer
@@ -310,8 +384,8 @@ class TrainingEngine:
 def train(config: TrainConfig | Mapping[str, Any]) -> EDMTrainer:
     train_config = TrainConfig.from_mapping(dict(config) if not isinstance(config, TrainConfig) else config)
     workspace = TrainingWorkspace.from_config(train_config)
-    workspace.prepare(train_config)
-    event_sink = JsonlEventSink(workspace.events_path)
+    workspace.prepare(train_config, reset_control=os.environ.get("DIFFUSION_TOYBOX_WEB_CONTROL") != "1")
+    event_sink = JsonlEventSink(workspace.events_path, echo=False)
     components = create_training_components(train_config)
     engine = TrainingEngine(train_config, workspace, components, event_sink)
     return engine.run()

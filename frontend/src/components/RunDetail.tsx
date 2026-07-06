@@ -1,5 +1,5 @@
-import { FileText, Gauge, ImageIcon, Square } from "lucide-react";
-import type { RunEvent, RunRecord } from "../types";
+import { Camera, FileText, Gauge, ImageIcon, RotateCcw, Save, Square } from "lucide-react";
+import type { MetricRecord, RunEvent, RunRecord } from "../types";
 import { formatBytes, formatTime } from "../utils/format";
 import { MetricChart } from "./MetricChart";
 import { StatusPill } from "./StatusPill";
@@ -23,17 +23,91 @@ function RunArtifacts({ run }: { run: RunRecord }) {
   );
 }
 
+function eventText(event: RunEvent): string {
+  const step = event.step ?? event.payload.step;
+  const prefix = typeof step === "number" ? `step ${step}: ` : "";
+  if (event.type === "metrics") {
+    const loss = Number(event.payload.mean_loss ?? event.payload.mean_denoising_loss ?? event.payload.loss);
+    return `${prefix}loss ${Number.isFinite(loss) ? loss.toFixed(4) : "-"}`;
+  }
+  if (event.type === "control") {
+    return `${prefix}已请求 ${event.payload.command === "checkpoint" ? "保存 checkpoint" : "采样"}`;
+  }
+  if (event.type === "sample") {
+    return `${prefix}采样完成`;
+  }
+  if (event.type === "checkpoint") {
+    return `${prefix}${event.payload.final ? "最终 checkpoint" : "checkpoint 已保存"}`;
+  }
+  if (event.type === "resume") {
+    return `${prefix}恢复训练`;
+  }
+  if (event.type === "finished") {
+    return `${prefix}训练完成`;
+  }
+  if (event.type === "interrupted") {
+    return `${prefix}已中断并保存恢复点`;
+  }
+  if (event.type === "error" || event.type === "control_error") {
+    return `${prefix}${String(event.payload.message ?? "发生错误")}`;
+  }
+  if (event.type === "setup") {
+    const params = event.payload.model_parameters;
+    if (params && typeof params === "object" && !Array.isArray(params)) {
+      const total = Number(params.total);
+      return `${prefix}模型 ${Number.isFinite(total) ? `${(total / 1_000_000).toFixed(1)}M` : "已准备"}`;
+    }
+    return `${prefix}训练环境已准备`;
+  }
+  return `${prefix}${event.type}`;
+}
+
+function ActivityTimeline({ events, logTail }: { events: RunEvent[]; logTail: string }) {
+  const visible = events
+    .filter((event) => ["metrics", "control", "sample", "checkpoint", "resume", "finished", "interrupted", "error", "control_error", "setup"].includes(event.type))
+    .slice(-28)
+    .reverse();
+
+  return (
+    <div className="activity-panel">
+      <div className="activity-list">
+        {visible.map((event, index) => (
+          <div className={`activity-item activity-${event.type}`} key={`${event.time}-${event.type}-${index}`}>
+            <span>{eventText(event)}</span>
+            <time>{formatTime(event.time)}</time>
+          </div>
+        ))}
+        {visible.length === 0 && <div className="empty compact">暂无活动</div>}
+      </div>
+      {logTail && <pre className="log-tail">{logTail}</pre>}
+    </div>
+  );
+}
+
 export function RunDetail({
   run,
   events,
+  metrics,
   onStop,
-  stopping,
+  onSample,
+  onCheckpoint,
+  onResume,
+  busy,
   mode = "summary",
 }: {
   run: RunRecord | null;
   events: RunEvent[];
+  metrics: MetricRecord[];
   onStop: () => void;
-  stopping: boolean;
+  onSample: () => void;
+  onCheckpoint: () => void;
+  onResume: () => void;
+  busy: {
+    stopping: boolean;
+    sampling: boolean;
+    checkpointing: boolean;
+    resuming: boolean;
+  };
   mode?: "summary" | "artifacts";
 }) {
   if (!run) {
@@ -46,6 +120,9 @@ export function RunDetail({
 
   const sample = run.artifacts.samples[0];
   const latestSampleSrc = sample ? `/api/runs/${encodeURIComponent(run.run_id)}/artifacts/samples/${encodeURIComponent(sample.name)}?t=${run.updated_at}` : null;
+  const isRunning = run.status === "running";
+  const isActive = run.status === "running" || run.status === "stopping";
+  const canResume = ["stopped", "failed", "interrupted", "finished"].includes(run.status) && run.artifacts.checkpoints.length > 0;
 
   return (
     <section className="panel run-detail">
@@ -57,9 +134,20 @@ export function RunDetail({
             <span>{formatTime(run.created_at)}</span>
           </div>
         </div>
-        <ToolbarButton title="停止训练" onClick={onStop} disabled={run.status !== "running"} busy={stopping}>
-          <Square size={17} />
-        </ToolbarButton>
+        <div className="run-actions">
+          <ToolbarButton title="采样" onClick={onSample} disabled={!isRunning} busy={busy.sampling}>
+            <Camera size={17} />
+          </ToolbarButton>
+          <ToolbarButton title="保存 checkpoint" onClick={onCheckpoint} disabled={!isRunning} busy={busy.checkpointing}>
+            <Save size={17} />
+          </ToolbarButton>
+          <ToolbarButton title="恢复训练" onClick={onResume} disabled={!canResume} busy={busy.resuming}>
+            <RotateCcw size={17} />
+          </ToolbarButton>
+          <ToolbarButton title="停止训练" onClick={onStop} disabled={!isRunning} busy={busy.stopping}>
+            <Square size={17} />
+          </ToolbarButton>
+        </div>
       </div>
 
       <div className="summary-grid">
@@ -83,7 +171,7 @@ export function RunDetail({
             <h3>
               <Gauge size={16} /> 指标
             </h3>
-            <MetricChart events={events} />
+            <MetricChart metrics={metrics} />
           </section>
         )}
 
@@ -103,9 +191,9 @@ export function RunDetail({
 
         <section className="log-section">
           <h3>
-            <FileText size={16} /> 日志
+            <FileText size={16} /> 活动
           </h3>
-          <pre className="log-tail">{run.log_tail || "暂无日志"}</pre>
+          <ActivityTimeline events={events} logTail={run.log_tail} />
         </section>
       </div>
     </section>

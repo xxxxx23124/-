@@ -5,12 +5,14 @@ import gc
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
 from src.diffusion_toybox.config import default_train_config
 from src.diffusion_toybox.web.app import app
-from src.diffusion_toybox.web.runs import RunRecord, RunStore
+from src.diffusion_toybox.web.runs import RunManager, RunRecord, RunStore
 
 
 class WebTests(unittest.TestCase):
@@ -18,7 +20,7 @@ class WebTests(unittest.TestCase):
         client = TestClient(app)
         response = client.get("/api/configs/default")
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()["data"]["batch_size"], 16)
+        self.assertEqual(response.json()["data"]["batch_size"], 8)
         self.assertIs(response.json()["edm"]["use_router_auxiliary_loss"], True)
 
     def test_config_schema_uses_yaml_defaults(self) -> None:
@@ -63,6 +65,106 @@ class WebTests(unittest.TestCase):
             self.assertEqual(restored.status, "finished")
             self.assertEqual(store.list()[0].run_id, "run_1")
             del restored
+            del store
+            gc.collect()
+            time.sleep(0.1)
+
+    def test_run_manager_queues_control_command(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = RunStore(Path(tmp) / "runs.sqlite3")
+            manager = RunManager(store)
+            output_dir = Path(tmp) / "run_1"
+            record = RunRecord(
+                run_id="run_1",
+                status="running",
+                pid=123,
+                created_at=1.0,
+                updated_at=1.0,
+                output_dir=output_dir,
+                config_path=output_dir / "web" / "config.yaml",
+                log_path=output_dir / "web" / "train.log",
+                event_path=output_dir / "events.jsonl",
+                config=default_train_config().as_plain_dict(),
+            )
+            store.upsert(record)
+
+            updated = manager.queue_control("run_1", "sample")
+
+            self.assertIsNotNone(updated)
+            command_text = (output_dir / "control.jsonl").read_text(encoding="utf-8")
+            self.assertIn('"type": "sample"', command_text)
+            event_text = (output_dir / "events.jsonl").read_text(encoding="utf-8")
+            self.assertIn('"type": "control"', event_text)
+            del updated
+            del manager
+            del store
+            gc.collect()
+            time.sleep(0.1)
+
+    def test_run_manager_resumes_original_run(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = RunStore(Path(tmp) / "runs.sqlite3")
+            output_dir = Path(tmp) / "run_1"
+            checkpoint = output_dir / "checkpoints" / "latest.pt"
+            checkpoint.parent.mkdir(parents=True)
+            checkpoint.write_bytes(b"checkpoint")
+            config = default_train_config().as_plain_dict()
+            config["paths"]["output_dir"] = str(output_dir)
+            record = RunRecord(
+                run_id="run_1",
+                status="stopped",
+                pid=None,
+                created_at=1.0,
+                updated_at=2.0,
+                output_dir=output_dir,
+                config_path=output_dir / "web" / "launch_config.yaml",
+                log_path=output_dir / "web" / "train.log",
+                event_path=output_dir / "events.jsonl",
+                config=config,
+                exit_code=0,
+            )
+            record.log_path.parent.mkdir(parents=True)
+            store.upsert(record)
+            manager = RunManager(store)
+
+            fake_process = SimpleNamespace(pid=456, poll=lambda: None)
+            with patch.object(manager, "_spawn_training_process", return_value=fake_process):
+                resumed = manager.resume("run_1")
+
+            self.assertIsNotNone(resumed)
+            self.assertEqual(resumed.run_id, "run_1")
+            self.assertEqual(resumed.status, "running")
+            self.assertEqual(resumed.pid, 456)
+            self.assertEqual(Path(resumed.config["paths"]["output_dir"]), output_dir)
+            self.assertTrue(str(resumed.config["paths"]["resume"]).endswith("latest.pt"))
+            del resumed
+            del manager
+            del store
+            gc.collect()
+            time.sleep(0.1)
+
+    def test_run_manager_resume_requires_checkpoint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = RunStore(Path(tmp) / "runs.sqlite3")
+            output_dir = Path(tmp) / "run_1"
+            record = RunRecord(
+                run_id="run_1",
+                status="stopped",
+                pid=None,
+                created_at=1.0,
+                updated_at=2.0,
+                output_dir=output_dir,
+                config_path=output_dir / "web" / "launch_config.yaml",
+                log_path=output_dir / "web" / "train.log",
+                event_path=output_dir / "events.jsonl",
+                config=default_train_config().as_plain_dict(),
+                exit_code=0,
+            )
+            store.upsert(record)
+            manager = RunManager(store)
+            with self.assertRaises(ValueError):
+                manager.resume("run_1")
+            del manager
             del store
             gc.collect()
             time.sleep(0.1)

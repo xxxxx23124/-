@@ -6,6 +6,7 @@ from pydantic import ValidationError
 
 from src.diffusion_toybox.config import TrainConfig, default_train_config
 from src.diffusion_toybox.config.schema import get_config_schema
+from src.diffusion_toybox.training.factory import count_model_parameters, create_model
 
 
 class ConfigTests(unittest.TestCase):
@@ -14,8 +15,12 @@ class ConfigTests(unittest.TestCase):
         payload = config.as_plain_dict()
         restored = TrainConfig.from_mapping(payload)
         self.assertEqual(restored.effective_batch_size, config.effective_batch_size)
+        self.assertEqual(restored.effective_batch_size, 128)
+        self.assertEqual(payload["data"]["batch_size"], 8)
         self.assertEqual(payload["data"]["image_size"], 128)
         self.assertIs(payload["edm"]["use_router_auxiliary_loss"], True)
+        self.assertNotIn("sample_every", payload["outputs"])
+        self.assertNotIn("save_every", payload["outputs"])
 
     def test_partial_config_inherits_yaml_defaults(self) -> None:
         config = TrainConfig.from_mapping({"data": {"batch_size": 4}})
@@ -41,6 +46,16 @@ class ConfigTests(unittest.TestCase):
         data_group = next(group for group in schema["groups"] if group["key"] == "data")
         field_keys = [field["key"] for field in data_group["fields"]]
         self.assertIn("batch_size", field_keys)
+        outputs_group = next(group for group in schema["groups"] if group["key"] == "outputs")
+        output_keys = [field["key"] for field in outputs_group["fields"]]
+        self.assertNotIn("sample_every", output_keys)
+        self.assertNotIn("save_every", output_keys)
+
+    def test_default_model_is_near_target_parameter_count(self) -> None:
+        model = create_model(default_train_config())
+        total = count_model_parameters(model)["total"]
+        self.assertGreaterEqual(total, 145_000_000)
+        self.assertLessEqual(total, 160_000_000)
 
 
 if __name__ == "__main__":

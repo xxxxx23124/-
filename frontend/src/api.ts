@@ -1,4 +1,4 @@
-import type { ConfigSchema, RunEvent, RunRecord, TrainConfig } from "./types";
+import type { ConfigSchema, MetricRecord, RunEvent, RunRecord, TrainConfig } from "./types";
 
 export class ApiError extends Error {
   status: number;
@@ -55,6 +55,20 @@ export const client = {
     api<RunRecord>(`/api/runs/${encodeURIComponent(runId)}/stop`, {
       method: "POST",
     }),
+  sampleRun: (runId: string) =>
+    api<RunRecord>(`/api/runs/${encodeURIComponent(runId)}/sample`, {
+      method: "POST",
+    }),
+  checkpointRun: (runId: string) =>
+    api<RunRecord>(`/api/runs/${encodeURIComponent(runId)}/checkpoint`, {
+      method: "POST",
+    }),
+  resumeRun: (runId: string) =>
+    api<RunRecord>(`/api/runs/${encodeURIComponent(runId)}/resume`, {
+      method: "POST",
+    }),
   events: (runId: string, limit = 200) =>
     api<RunEvent[]>(`/api/runs/${encodeURIComponent(runId)}/events?limit=${limit}`),
+  metrics: (runId: string, limit = 5000) =>
+    api<MetricRecord[]>(`/api/runs/${encodeURIComponent(runId)}/metrics?limit=${limit}`),
 };

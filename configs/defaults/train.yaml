@@ -8,8 +8,8 @@ paths:
 data:
   image_size: 128
   total_steps: 200000
-  batch_size: 16
-  gradient_accumulation_steps: 8
+  batch_size: 8
+  gradient_accumulation_steps: 16
   num_workers: 4
   pin_memory: true
   prefetch_factor: 2
@@ -57,17 +57,17 @@ model:
   rope_base: 500.0
   rope_max_size: null
   groups: 4
-  dense_inc: 12
+  dense_inc: 32
   dual_path_expansion_ratio: 4
-  stem_channels: 48
-  encoder_channels: [48, 96, 220]
+  stem_channels: 64
+  encoder_channels: [64, 128, 224]
   encoder_blocks: [1, 2, 3]
   decoder_blocks: [3, 2, 1]
-  decoder_channels: [220, 96, 48]
-  bottleneck_channels: 384
-  bottleneck_inner_channels: 512
-  bottleneck_layers: 4
-  bottleneck_heads: 8
+  decoder_channels: [224, 128, 64]
+  bottleneck_channels: 512
+  bottleneck_inner_channels: 768
+  bottleneck_layers: 8
+  bottleneck_heads: 12
   bottleneck_ffn_mult: 4.0
   stage_transformer_blocks: 1
   stage_transformer_ffn_mult: 2.0
@@ -75,14 +75,14 @@ model:
   mp_residual: true
   encoder_attn_levels: [2]
   decoder_attn_levels: [0]
-  encoder_attn_heads: 4
-  decoder_attn_heads: 4
+  encoder_attn_heads: 5
+  decoder_attn_heads: 5
   ortho_weight: 0.000001
   router_temperature: 1.0
   router_balance_weight: 0.000001
   router_entropy_weight: 0.0
   sigma_cond_conv_roles: [dual_path_spatial, bottleneck_proj, final]
-  gradient_checkpointing: false
+  gradient_checkpointing: true
 
 runtime:
   allow_tf32: true
@@ -104,10 +104,6 @@ runtime:
 
 outputs:
   log_every: 50
-  sample_every: 1000
-  save_every: 4000
-  sample_at_step_zero: true
   sample_batch_size: 16
   sample_nrow: 4
   sample_use_ema: true
-  save_at_end: true
