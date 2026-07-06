@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 
 @dataclass
@@ -50,10 +50,9 @@ class EDMConfig:
     s_min: float = 0.0
     s_max: float = 1.0e20
     s_noise: float = 1.0
-    noise_conditioning: str = "edm"
+    noise_conditioning: Literal["edm", "sigma"] = "edm"
     clamp_training_sigmas: bool = True
     use_ortho_auxiliary_loss: bool = True
-    use_auxiliary_loss: bool | None = None
     use_router_auxiliary_loss: bool = False
     gradient_accumulation_steps: int = 8
     max_grad_norm: float | None = 1.0
@@ -73,9 +72,6 @@ class EDMConfig:
         if self.torch_compile is None:
             self.torch_compile = TorchCompileConfig(enabled=False)
         self.torch_compile.validate()
-        if self.use_auxiliary_loss is not None:
-            self.use_ortho_auxiliary_loss = bool(self.use_auxiliary_loss)
-
         if self.sigma_data <= 0:
             raise ValueError("sigma_data must be positive.")
         if self.p_std <= 0:

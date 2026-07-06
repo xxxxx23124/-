@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Literal, Mapping, cast
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -49,6 +49,11 @@ class DataConfig(ConfigBase):
     prefetch_factor: int = Field(2, ge=1, description="Prefetched batches per worker.")
     random_horizontal_flip: bool = Field(True, description="Use random horizontal flips.")
     random_geometric_augment: bool = Field(True, description="Use square dihedral rotations/reflections.")
+    bad_sample_policy: Literal["raise", "skip"] = Field(
+        "raise",
+        description="How the dataset handles unreadable samples: raise immediately or skip with bounded retries.",
+    )
+    max_bad_sample_retries: int = Field(8, ge=0, description="Maximum alternate samples tried when bad_sample_policy is skip.")
 
     @field_validator("image_size", mode="before")
     @classmethod
@@ -102,7 +107,7 @@ class EDMSettings(ConfigBase):
     s_min: float = Field(0.0, ge=0.0, description="Minimum sigma for churn.")
     s_max: float = Field(1.0e20, ge=0.0, description="Maximum sigma for churn.")
     s_noise: float = Field(1.0, ge=0.0, description="Churn noise multiplier.")
-    noise_conditioning: str = Field("edm", description="Conditioning value passed to the network: edm or sigma.")
+    noise_conditioning: Literal["edm", "sigma"] = Field("edm", description="Conditioning value passed to the network: edm or sigma.")
     clamp_training_sigmas: bool = Field(True, description="Clamp training sigmas into the sampler range.")
     ema_decay: float | None = Field(0.999, description="EMA decay; null disables EMA.")
     use_ortho_auxiliary_loss: bool = Field(True, description="Enable model orthogonal auxiliary loss when supported.")
@@ -114,8 +119,6 @@ class EDMSettings(ConfigBase):
     def _validate_edm(self) -> EDMSettings:
         if self.sigma_min >= self.sigma_max:
             raise ValueError("sigma_min must be smaller than sigma_max.")
-        if self.noise_conditioning not in {"edm", "sigma"}:
-            raise ValueError("noise_conditioning must be either 'edm' or 'sigma'.")
         if self.ema_decay is not None and not (0.0 <= self.ema_decay < 1.0):
             raise ValueError("ema_decay must be in [0, 1) or null.")
         return self
@@ -206,7 +209,7 @@ class RuntimeConfig(ConfigBase):
     compile_require_cuda: bool = True
     compile_disable_on_windows: bool = True
     compile_suppress_errors: bool = False
-    compile_fallback_to_eager: bool = True
+    compile_fallback_to_eager: bool = False
     compile_warn_on_skip: bool = True
     seed: int = 42
     sample_seed: int = 12_345
@@ -228,14 +231,42 @@ class OutputsConfig(ConfigBase):
     sample_use_ema: bool = True
 
 
+def _default_paths_config() -> PathsConfig:
+    return PathsConfig.model_validate({})
+
+
+def _default_data_config() -> DataConfig:
+    return DataConfig.model_validate({})
+
+
+def _default_optimizer_config() -> OptimizerConfig:
+    return OptimizerConfig.model_validate({})
+
+
+def _default_edm_settings() -> EDMSettings:
+    return EDMSettings.model_validate({})
+
+
+def _default_model_config() -> ModelConfig:
+    return ModelConfig.model_validate({})
+
+
+def _default_runtime_config() -> RuntimeConfig:
+    return RuntimeConfig.model_validate({})
+
+
+def _default_outputs_config() -> OutputsConfig:
+    return OutputsConfig.model_validate({})
+
+
 class TrainConfig(ConfigBase):
-    paths: PathsConfig = Field(default_factory=PathsConfig)
-    data: DataConfig = Field(default_factory=DataConfig)
-    optimizer: OptimizerConfig = Field(default_factory=OptimizerConfig)
-    edm: EDMSettings = Field(default_factory=EDMSettings)
-    model: ModelConfig = Field(default_factory=ModelConfig)
-    runtime: RuntimeConfig = Field(default_factory=RuntimeConfig)
-    outputs: OutputsConfig = Field(default_factory=OutputsConfig)
+    paths: PathsConfig = Field(default_factory=_default_paths_config)
+    data: DataConfig = Field(default_factory=_default_data_config)
+    optimizer: OptimizerConfig = Field(default_factory=_default_optimizer_config)
+    edm: EDMSettings = Field(default_factory=_default_edm_settings)
+    model: ModelConfig = Field(default_factory=_default_model_config)
+    runtime: RuntimeConfig = Field(default_factory=_default_runtime_config)
+    outputs: OutputsConfig = Field(default_factory=_default_outputs_config)
 
     @model_validator(mode="after")
     def _validate_paths(self) -> TrainConfig:
@@ -305,7 +336,8 @@ def missing_default_config_keys(data: Mapping[str, Any]) -> list[str]:
         group_data = data[group_name]
         if not isinstance(group_data, Mapping):
             continue
-        for field_name in group_field.annotation.model_fields:
+        group_model = cast(type[ConfigBase], group_field.annotation)
+        for field_name in group_model.model_fields:
             if field_name not in group_data:
                 missing.append(f"{group_name}.{field_name}")
     return missing
@@ -355,7 +387,7 @@ def train_config_schema() -> dict[str, Any]:
         ("runtime", "运行时"),
         ("outputs", "日志和手动采样"),
     ):
-        group_model = TrainConfig.model_fields[group_key].annotation
+        group_model = cast(type[ConfigBase], TrainConfig.model_fields[group_key].annotation)
         fields = []
         for field_key, field_info in group_model.model_fields.items():
             annotation = str(field_info.annotation)

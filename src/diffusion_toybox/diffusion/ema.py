@@ -70,5 +70,5 @@ class EMAModel:
         shadow_params = state_dict["shadow_params"]
         if len(shadow_params) != len(self.shadow_params):
             raise ValueError("EMA state has a different number of parameters.")
-        for dst, src in zip(self.shadow_params, shadow_params):
+        for dst, src in zip(self.shadow_params, shadow_params, strict=False):
             dst.copy_(src.to(device=dst.device, dtype=dst.dtype))

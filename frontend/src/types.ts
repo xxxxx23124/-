@@ -44,7 +44,7 @@ export type RunStatus =
   | "finished"
   | "failed"
   | "interrupted"
-  | "unknown";
+  | "orphaned";
 
 export type RunRecord = {
   run_id: string;

@@ -6,7 +6,12 @@ from pydantic import ValidationError
 
 from src.diffusion_toybox.config import TrainConfig, default_train_config
 from src.diffusion_toybox.config.schema import get_config_schema
-from src.diffusion_toybox.training.factory import count_model_parameters, create_model
+from src.diffusion_toybox.diffusion.config import TorchCompileConfig
+from src.diffusion_toybox.training.factory import (
+    count_model_parameters,
+    create_edm_config,
+    create_model,
+)
 
 
 class ConfigTests(unittest.TestCase):
@@ -18,7 +23,10 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(restored.effective_batch_size, 128)
         self.assertEqual(payload["data"]["batch_size"], 8)
         self.assertEqual(payload["data"]["image_size"], 128)
+        self.assertEqual(payload["data"]["bad_sample_policy"], "raise")
+        self.assertEqual(payload["data"]["max_bad_sample_retries"], 8)
         self.assertIs(payload["edm"]["use_router_auxiliary_loss"], True)
+        self.assertIs(payload["runtime"]["compile_fallback_to_eager"], False)
         self.assertNotIn("sample_every", payload["outputs"])
         self.assertNotIn("save_every", payload["outputs"])
 
@@ -37,6 +45,26 @@ class ConfigTests(unittest.TestCase):
         payload["paths"]["init_from"] = "runs/b/checkpoints/latest.pt"
         with self.assertRaises(ValidationError):
             TrainConfig.from_mapping(payload)
+
+    def test_rejects_invalid_literals(self) -> None:
+        payload = default_train_config().as_plain_dict()
+        payload["data"]["bad_sample_policy"] = "hide"
+        with self.assertRaises(ValidationError):
+            TrainConfig.from_mapping(payload)
+
+        payload = default_train_config().as_plain_dict()
+        payload["edm"]["noise_conditioning"] = "mystery"
+        with self.assertRaises(ValidationError):
+            TrainConfig.from_mapping(payload)
+
+    def test_create_edm_config_maps_train_config_contract(self) -> None:
+        config = default_train_config()
+        edm_config = create_edm_config(config)
+        self.assertIsInstance(edm_config.torch_compile, TorchCompileConfig)
+        assert isinstance(edm_config.torch_compile, TorchCompileConfig)
+        self.assertEqual(edm_config.noise_conditioning, config.edm.noise_conditioning)
+        self.assertEqual(edm_config.gradient_accumulation_steps, config.data.gradient_accumulation_steps)
+        self.assertEqual(edm_config.torch_compile.fallback_to_eager, config.runtime.compile_fallback_to_eager)
 
     def test_schema_is_grouped_from_pydantic_models(self) -> None:
         schema = get_config_schema()

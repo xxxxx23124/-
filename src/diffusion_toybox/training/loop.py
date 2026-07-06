@@ -4,7 +4,7 @@ import json
 import os
 import sys
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterator, Mapping, Sized
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -18,7 +18,11 @@ from tqdm.auto import tqdm
 from src.diffusion_toybox.config import TrainConfig, save_train_config
 from src.diffusion_toybox.diffusion.checkpoint import load_checkpoint, save_checkpoint
 from src.diffusion_toybox.diffusion.trainer import EDMTrainer
-from src.diffusion_toybox.training.events import JsonlEventSink, RunningAverages, TrainingEventSink
+from src.diffusion_toybox.training.events import (
+    JsonlEventSink,
+    RunningAverages,
+    TrainingEventSink,
+)
 from src.diffusion_toybox.training.factory import (
     count_model_parameters,
     create_dataloader,
@@ -33,6 +37,7 @@ from src.diffusion_toybox.training.factory import (
     seed_everything,
     sync_optimizer_lrs_from_scheduler,
 )
+from src.diffusion_toybox.web.contracts import ControlCommandType
 
 
 @dataclass
@@ -75,7 +80,111 @@ class TrainingComponents:
     device: torch.device
 
 
-def cycle_dataloader(dataloader: DataLoader) -> Iterable[Any]:
+@dataclass(frozen=True)
+class TrainingControlCommand:
+    command_id: str
+    command_type: ControlCommandType
+    raw: dict[str, Any]
+
+
+class ControlCommandQueue:
+    def __init__(self, path: Path, events: TrainingEventSink):
+        self.path = path
+        self.events = events
+        self._offset = 0
+
+    def read_new(self) -> list[TrainingControlCommand]:
+        if not self.path.exists():
+            return []
+        if self.path.stat().st_size < self._offset:
+            self._offset = 0
+        with self.path.open("r", encoding="utf-8", errors="replace") as f:
+            f.seek(self._offset)
+            lines = f.readlines()
+            self._offset = f.tell()
+
+        commands: list[TrainingControlCommand] = []
+        for line in lines:
+            if not line.strip():
+                continue
+            try:
+                value = json.loads(line)
+            except json.JSONDecodeError as exc:
+                self.events.emit(
+                    "control_error",
+                    {"class": exc.__class__.__name__, "message": str(exc), "line": line.strip()},
+                )
+                continue
+            if not isinstance(value, dict):
+                self.events.emit(
+                    "control_error",
+                    {"class": "TypeError", "message": "Control command must be an object.", "command": value},
+                )
+                continue
+            try:
+                command_type = ControlCommandType(value.get("type"))
+            except ValueError as exc:
+                self.events.emit(
+                    "control_error",
+                    {
+                        "class": exc.__class__.__name__,
+                        "message": f"Unsupported control command: {value.get('type')}",
+                        "command": value,
+                    },
+                )
+                continue
+            commands.append(
+                TrainingControlCommand(
+                    command_id=safe_command_id(value.get("id")),
+                    command_type=command_type,
+                    raw=value,
+                )
+            )
+        return commands
+
+
+class TrainingCheckpointWriter:
+    def __init__(self, workspace: TrainingWorkspace, components: TrainingComponents, config: TrainConfig):
+        self.workspace = workspace
+        self.components = components
+        self.config = config
+
+    def path_for(self, step: int, *, command_id: str | None = None, final: bool = False, interrupted: bool = False) -> Path:
+        if final:
+            return self.workspace.checkpoints_dir / f"final_step_{step:08d}.pt"
+        if interrupted:
+            return self.workspace.checkpoints_dir / f"interrupt_step_{step:08d}.pt"
+        suffix = f"_{safe_command_id(command_id)}" if command_id else ""
+        return self.workspace.checkpoints_dir / f"checkpoint_step_{step:08d}{suffix}.pt"
+
+    def save(
+        self,
+        step: int,
+        *,
+        command_id: str | None = None,
+        final: bool = False,
+        interrupted: bool = False,
+    ) -> tuple[Path, Path]:
+        latest_path = self.workspace.checkpoints_dir / "latest.pt"
+        step_path = self.path_for(step, command_id=command_id, final=final, interrupted=interrupted)
+        save_training_checkpoint(
+            latest_path,
+            self.components.trainer,
+            self.components.optimizer,
+            self.components.scheduler,
+            self.config,
+        )
+        save_training_checkpoint(
+            step_path,
+            self.components.trainer,
+            self.components.optimizer,
+            self.components.scheduler,
+            self.config,
+        )
+        return latest_path, step_path
+
+
+def cycle_dataloader(dataloader: DataLoader) -> Iterator[Any]:
     while True:
         for batch in dataloader:
             yield batch
@@ -201,13 +310,16 @@ class TrainingEngine:
         self.workspace = workspace
         self.components = components
         self.events = events
-        self._control_offset = 0
+        self.control_queue = ControlCommandQueue(workspace.control_path, events)
+        self.checkpoints = TrainingCheckpointWriter(workspace, components, config)
 
     def _emit_setup(self) -> None:
         counts = count_model_parameters(self.components.model)
+        dataset = self.components.dataloader.dataset
+        image_count = len(dataset) if isinstance(dataset, Sized) else None
         payload: dict[str, Any] = {
             "device": str(self.components.device),
-            "images": len(self.components.dataloader.dataset),
+            "images": image_count,
             "batch_size": self.config.data.batch_size,
             "gradient_accumulation_steps": self.config.data.gradient_accumulation_steps,
             "effective_batch_size": self.config.effective_batch_size,
@@ -226,12 +338,7 @@ class TrainingEngine:
         self.events.emit("setup", payload, step=self.components.trainer.global_step)
 
     def _checkpoint_path(self, step: int, *, command_id: str | None = None, final: bool = False, interrupted: bool = False) -> Path:
-        if final:
-            return self.workspace.checkpoints_dir / f"final_step_{step:08d}.pt"
-        if interrupted:
-            return self.workspace.checkpoints_dir / f"interrupt_step_{step:08d}.pt"
-        suffix = f"_{safe_command_id(command_id)}" if command_id else ""
-        return self.workspace.checkpoints_dir / f"checkpoint_step_{step:08d}{suffix}.pt"
+        return self.checkpoints.path_for(step, command_id=command_id, final=final, interrupted=interrupted)
 
     def _save_checkpoint(
         self,
@@ -241,59 +348,26 @@ class TrainingEngine:
         final: bool = False,
         interrupted: bool = False,
     ) -> tuple[Path, Path]:
-        latest_path = self.workspace.checkpoints_dir / "latest.pt"
-        step_path = self._checkpoint_path(step, command_id=command_id, final=final, interrupted=interrupted)
-        save_training_checkpoint(latest_path, self.components.trainer, self.components.optimizer, self.components.scheduler, self.config)
-        save_training_checkpoint(step_path, self.components.trainer, self.components.optimizer, self.components.scheduler, self.config)
-        return latest_path, step_path
-
-    def _read_control_commands(self) -> list[dict[str, Any]]:
-        path = self.workspace.control_path
-        if not path.exists():
-            return []
-        if path.stat().st_size < self._control_offset:
-            self._control_offset = 0
-        commands: list[dict[str, Any]] = []
-        with path.open("r", encoding="utf-8", errors="replace") as f:
-            f.seek(self._control_offset)
-            lines = f.readlines()
-            self._control_offset = f.tell()
-        for line in lines:
-            if not line.strip():
-                continue
-            try:
-                value = json.loads(line)
-            except json.JSONDecodeError as exc:
-                self.events.emit("control_error", {"message": str(exc), "line": line.strip()})
-                continue
-            if not isinstance(value, dict):
-                self.events.emit("control_error", {"message": "Control command must be an object."})
-                continue
-            commands.append(value)
-        return commands
+        return self.checkpoints.save(step, command_id=command_id, final=final, interrupted=interrupted)
 
     def _handle_control_commands(self, step: int) -> None:
-        for command in self._read_control_commands():
-            command_type = str(command.get("type") or "")
-            command_id = safe_command_id(command.get("id"))
-            if command_type == "sample":
+        for command in self.control_queue.read_new():
+            if command.command_type == ControlCommandType.SAMPLE:
                 path = sample_and_save(
                     self.components.trainer,
                     self.config,
                     step,
                     self.workspace.samples_dir,
-                    command_id=command_id,
+                    command_id=command.command_id,
                 )
-                self.events.emit("sample", {"path": str(path), "manual": True, "command_id": command_id}, step=step)
-            elif command_type == "checkpoint":
-                latest_path, step_path = self._save_checkpoint(step, command_id=command_id)
+                self.events.emit("sample", {"path": str(path), "manual": True, "command_id": command.command_id}, step=step)
+            elif command.command_type == ControlCommandType.CHECKPOINT:
+                latest_path, step_path = self._save_checkpoint(step, command_id=command.command_id)
                 self.events.emit(
                     "checkpoint",
-                    {"latest": str(latest_path), "path": str(step_path), "manual": True, "command_id": command_id},
+                    {"latest": str(latest_path), "path": str(step_path), "manual": True, "command_id": command.command_id},
                     step=step,
                 )
-            else:
-                self.events.emit("control_error", {"message": f"Unknown control command: {command_type}", "command": command})
 
     def run(self) -> EDMTrainer:
         trainer = self.components.trainer
@@ -338,11 +412,17 @@ class TrainingEngine:
                 step = trainer.global_step
                 next_lr = float(self.components.scheduler.get_last_lr()[0])
                 progress.update(1)
+                loss_value = logs["loss"]
+                sigma_mean = logs["sigma_mean"]
+                if not isinstance(loss_value, (int, float)) or isinstance(loss_value, bool):
+                    raise TypeError("Trainer log 'loss' must be numeric.")
+                if not isinstance(sigma_mean, (int, float)) or isinstance(sigma_mean, bool):
+                    raise TypeError("Trainer log 'sigma_mean' must be numeric.")
                 progress.set_postfix(
                     {
-                        "loss": f"{float(logs['loss']):.4f}",
+                        "loss": f"{float(loss_value):.4f}",
                         "lr": f"{step_lr:.2e}",
-                        "sigma": f"{float(logs['sigma_mean']):.2f}",
+                        "sigma": f"{float(sigma_mean):.2f}",
                     }
                 )
 

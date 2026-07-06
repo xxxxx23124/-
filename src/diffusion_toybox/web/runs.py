@@ -9,6 +9,8 @@ import subprocess
 import sys
 import time
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,7 +18,16 @@ from typing import Any, Mapping
 
 from src.diffusion_toybox.config import TrainConfig, save_train_config
 from src.diffusion_toybox.config.loader import PROJECT_ROOT
-
+from src.diffusion_toybox.web.contracts import (
+    ACTIVE_RUN_STATUSES,
+    ArtifactItem,
+    ArtifactKind,
+    ControlCommandRecord,
+    ControlCommandType,
+    RunRecordResponse,
+    RunStatus,
+    coerce_run_status,
+)
 
 RUNS_ROOT = PROJECT_ROOT / "runs"
 RUN_DB_PATH = RUNS_ROOT / "experiments.sqlite3"
@@ -25,7 +36,7 @@ RUN_DB_PATH = RUNS_ROOT / "experiments.sqlite3"
 @dataclass
 class RunRecord:
     run_id: str
-    status: str
+    status: RunStatus
     created_at: float
     updated_at: float
     output_dir: Path
@@ -36,6 +47,9 @@ class RunRecord:
     pid: int | None = None
     exit_code: int | None = None
     error: str | None = None
+
+    def __post_init__(self) -> None:
+        self.status = coerce_run_status(self.status)
 
 
 def relative_path(path: Path) -> str:
@@ -93,7 +107,7 @@ def read_jsonl_tail(path: Path, limit: int = 200) -> list[dict[str, Any]]:
         try:
             value = json.loads(line)
         except json.JSONDecodeError:
-            value = {"type": "raw", "payload": {"line": line}}
+            value = {"time": time.time(), "type": "raw", "payload": {"line": line}}
         if isinstance(value, dict):
             events.append(value)
     return events
@@ -135,24 +149,22 @@ def latest_resume_checkpoint(output_dir: Path) -> Path | None:
     return max(candidates, key=lambda path: path.stat().st_mtime) if candidates else None
 
 
-def artifact_items(output_dir: Path, kind: str) -> list[dict[str, Any]]:
-    if kind not in {"samples", "checkpoints"}:
-        return []
-    directory = output_dir / kind
+def artifact_items(output_dir: Path, kind: ArtifactKind) -> list[ArtifactItem]:
+    directory = output_dir / kind.value
     if not directory.exists():
         return []
-    if kind == "samples":
+    if kind == ArtifactKind.SAMPLES:
         paths = sorted(directory.glob("*.png"), key=lambda path: path.stat().st_mtime, reverse=True)
     else:
         paths = sorted(directory.glob("*.pt"), key=lambda path: path.stat().st_mtime, reverse=True)
     return [
-        {
-            "name": path.name,
-            "path": relative_path(path),
-            "size": path.stat().st_size,
-            "modified_at": path.stat().st_mtime,
-            "kind": kind,
-        }
+        ArtifactItem(
+            name=path.name,
+            path=relative_path(path),
+            size=path.stat().st_size,
+            modified_at=path.stat().st_mtime,
+            kind=kind,
+        )
         for path in paths
     ]
 
@@ -168,8 +180,17 @@ class RunStore:
         conn.row_factory = sqlite3.Row
         return conn
 
+    @contextmanager
+    def connection(self) -> Iterator[sqlite3.Connection]:
+        conn = self.connect()
+        try:
+            yield conn
+            conn.commit()
+        finally:
+            conn.close()
+
     def _init_db(self) -> None:
-        with self.connect() as conn:
+        with self.connection() as conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS runs (
@@ -188,9 +209,10 @@ class RunStore:
                 )
                 """
             )
+            conn.execute("UPDATE runs SET status=? WHERE status=?", (RunStatus.ORPHANED.value, "unknown"))
 
     def upsert(self, record: RunRecord) -> None:
-        with self.connect() as conn:
+        with self.connection() as conn:
             conn.execute(
                 """
                 INSERT INTO runs (
@@ -212,7 +234,7 @@ class RunStore:
                 """,
                 (
                     record.run_id,
-                    record.status,
+                    record.status.value,
                     record.pid,
                     record.created_at,
                     record.updated_at,
@@ -226,27 +248,41 @@ class RunStore:
                 ),
             )
 
-    def update_status(self, run_id: str, status: str, *, exit_code: int | None = None, error: str | None = None) -> None:
-        with self.connect() as conn:
+    def update_status(
+        self,
+        run_id: str,
+        status: str | RunStatus,
+        *,
+        exit_code: int | None = None,
+        error: str | None = None,
+    ) -> None:
+        run_status = coerce_run_status(status)
+        with self.connection() as conn:
             conn.execute(
                 "UPDATE runs SET status=?, exit_code=?, error=?, updated_at=? WHERE run_id=?",
-                (status, exit_code, error, time.time(), run_id),
+                (run_status.value, exit_code, error, time.time(), run_id),
             )
 
     def get(self, run_id: str) -> RunRecord | None:
-        with self.connect() as conn:
+        with self.connection() as conn:
             row = conn.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
         return None if row is None else self._row_to_record(row)
 
     def list(self) -> list[RunRecord]:
-        with self.connect() as conn:
+        with self.connection() as conn:
             rows = conn.execute("SELECT * FROM runs ORDER BY created_at DESC").fetchall()
         return [self._row_to_record(row) for row in rows]
 
     def _row_to_record(self, row: sqlite3.Row) -> RunRecord:
+        try:
+            config = json.loads(row["config_json"])
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Run row {row['run_id']!r} has invalid config_json.") from exc
+        if not isinstance(config, dict):
+            raise ValueError(f"Run row {row['run_id']!r} config_json must decode to an object.")
         return RunRecord(
             run_id=row["run_id"],
-            status=row["status"],
+            status=coerce_run_status(row["status"]),
             pid=row["pid"],
             created_at=row["created_at"],
             updated_at=row["updated_at"],
@@ -254,7 +290,7 @@ class RunStore:
             config_path=Path(row["config_path"]),
             log_path=Path(row["log_path"]),
             event_path=Path(row["event_path"]),
-            config=json.loads(row["config_json"]),
+            config=config,
             exit_code=row["exit_code"],
             error=row["error"],
         )
@@ -272,8 +308,9 @@ def request_graceful_stop(process: subprocess.Popen[Any]) -> None:
             process.send_signal(signal.CTRL_BREAK_EVENT)
         else:
             process.send_signal(signal.SIGINT)
-    except Exception:
+    except (OSError, ValueError) as exc:
         process.terminate()
+        raise RuntimeError(f"Graceful stop failed; terminate was requested instead: {exc}") from exc
 
 
 def pid_exists(pid: int | None) -> bool:
@@ -292,7 +329,7 @@ def pid_exists(pid: int | None) -> bool:
             text=True,
             check=False,
         )
-    except Exception:
+    except (OSError, subprocess.SubprocessError):
         return False
     rows = list(csv.reader(result.stdout.splitlines()))
     return any(row and row[1].strip('"') == str(pid) for row in rows if len(row) > 1)
@@ -311,17 +348,12 @@ def append_event(path: Path, event_type: str, payload: Mapping[str, Any] | None 
         f.write(json.dumps(record, ensure_ascii=True, sort_keys=True) + "\n")
 
 
-def append_control_command(path: Path, command_type: str) -> dict[str, Any]:
-    if command_type not in {"sample", "checkpoint"}:
-        raise ValueError(f"Unsupported control command: {command_type}")
+def append_control_command(path: Path, command_type: str | ControlCommandType) -> ControlCommandRecord:
+    command_type = ControlCommandType(command_type)
     path.parent.mkdir(parents=True, exist_ok=True)
-    command = {
-        "id": uuid.uuid4().hex[:12],
-        "time": time.time(),
-        "type": command_type,
-    }
+    command = ControlCommandRecord(id=uuid.uuid4().hex[:12], time=time.time(), type=command_type)
     with path.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(command, ensure_ascii=True, sort_keys=True) + "\n")
+        f.write(json.dumps(command.model_dump(mode="json"), ensure_ascii=True, sort_keys=True) + "\n")
     return command
 
 
@@ -333,12 +365,22 @@ class RunManager:
 
     def recover_stale_running(self) -> None:
         for record in self.store.list():
-            if record.status != "running":
+            if record.status != RunStatus.RUNNING:
                 continue
             if pid_exists(record.pid):
-                self.store.update_status(record.run_id, "unknown", exit_code=None, error="Backend restarted while this run was active.")
+                self.store.update_status(
+                    record.run_id,
+                    RunStatus.ORPHANED,
+                    exit_code=None,
+                    error="Backend restarted while this run was active.",
+                )
             else:
-                self.store.update_status(record.run_id, "interrupted", exit_code=None, error="Process was not running after backend restart.")
+                self.store.update_status(
+                    record.run_id,
+                    RunStatus.INTERRUPTED,
+                    exit_code=None,
+                    error="Process was not running after backend restart.",
+                )
 
     def _control_path(self, output_dir: Path) -> Path:
         return output_dir / "control.jsonl"
@@ -390,7 +432,7 @@ class RunManager:
         now = time.time()
         record = RunRecord(
             run_id=run_id,
-            status="running",
+            status=RunStatus.RUNNING,
             pid=process.pid,
             created_at=now,
             updated_at=now,
@@ -408,10 +450,10 @@ class RunManager:
         record = self.get(run_id)
         if record is None:
             return None
-        if record.status in {"running", "stopping"}:
+        if record.status in ACTIVE_RUN_STATUSES:
             raise ValueError("Run is already active.")
-        if record.status == "unknown":
-            raise ValueError("Run status is unknown; resolve the existing process before resuming.")
+        if record.status == RunStatus.ORPHANED:
+            raise ValueError("Run is orphaned; resolve the existing process before resuming.")
 
         checkpoint = latest_resume_checkpoint(record.output_dir)
         if checkpoint is None:
@@ -444,7 +486,7 @@ class RunManager:
         now = time.time()
         resumed = RunRecord(
             run_id=record.run_id,
-            status="running",
+            status=RunStatus.RUNNING,
             pid=process.pid,
             created_at=record.created_at,
             updated_at=now,
@@ -467,12 +509,12 @@ class RunManager:
         return_code = process.poll()
         if return_code is None:
             return record
-        if record.status in {"running", "stopping"}:
-            if record.status == "stopping":
-                status = "stopped"
+        if record.status in ACTIVE_RUN_STATUSES:
+            if record.status == RunStatus.STOPPING:
+                status = RunStatus.STOPPED
                 error = None
             else:
-                status = "finished" if return_code == 0 else "failed"
+                status = RunStatus.FINISHED if return_code == 0 else RunStatus.FAILED
                 error = None if return_code == 0 else f"Process exited with code {return_code}."
             self.store.update_status(record.run_id, status, exit_code=return_code, error=error)
             self.processes.pop(record.run_id, None)
@@ -495,16 +537,20 @@ class RunManager:
             return None
         process = self.processes.get(run_id)
         if process is not None and process.poll() is None:
-            self.store.update_status(run_id, "stopping")
-            request_graceful_stop(process)
+            self.store.update_status(run_id, RunStatus.STOPPING)
+            try:
+                request_graceful_stop(process)
+            except RuntimeError as exc:
+                self.store.update_status(run_id, RunStatus.STOPPING, error=str(exc))
         updated = self.store.get(run_id)
         return self.refresh(updated or record)
 
-    def queue_control(self, run_id: str, command_type: str) -> RunRecord | None:
+    def queue_control(self, run_id: str, command_type: str | ControlCommandType) -> RunRecord | None:
+        command_type = ControlCommandType(command_type)
         record = self.get(run_id)
         if record is None:
             return None
-        if record.status != "running":
+        if record.status != RunStatus.RUNNING:
             raise ValueError("Run must be running to accept control commands.")
         command = append_control_command(self._control_path(record.output_dir), command_type)
         latest_metrics = latest_jsonl_record(record.output_dir / "metrics.jsonl")
@@ -513,42 +559,43 @@ class RunManager:
         append_event(
             record.event_path,
             "control",
-            {"command": command_type, "command_id": command["id"]},
+            {"command": command_type.value, "command_id": command.id},
             step=step,
         )
         return self.get(run_id)
 
-    def public_record(self, record: RunRecord) -> dict[str, Any]:
+    def public_record(self, record: RunRecord) -> RunRecordResponse:
         metrics = latest_jsonl_record(record.output_dir / "metrics.jsonl")
         sample = latest_sample(record.output_dir)
-        return {
-            "run_id": record.run_id,
-            "status": record.status,
-            "pid": record.pid,
-            "exit_code": record.exit_code,
-            "error": record.error,
-            "created_at": record.created_at,
-            "updated_at": record.updated_at,
-            "output_dir": relative_path(record.output_dir),
-            "config_path": relative_path(record.config_path),
-            "log_path": relative_path(record.log_path),
-            "event_path": relative_path(record.event_path),
-            "config": record.config,
-            "latest_metrics": metrics,
-            "latest_sample": None if sample is None else relative_path(sample),
-            "log_tail": read_filtered_log_tail(record.log_path),
-            "artifacts": {
-                "samples": artifact_items(record.output_dir, "samples"),
-                "checkpoints": artifact_items(record.output_dir, "checkpoints"),
+        return RunRecordResponse(
+            run_id=record.run_id,
+            status=record.status,
+            pid=record.pid,
+            exit_code=record.exit_code,
+            error=record.error,
+            created_at=record.created_at,
+            updated_at=record.updated_at,
+            output_dir=relative_path(record.output_dir),
+            config_path=relative_path(record.config_path),
+            log_path=relative_path(record.log_path),
+            event_path=relative_path(record.event_path),
+            config=record.config,
+            latest_metrics=metrics,
+            latest_sample=None if sample is None else relative_path(sample),
+            log_tail=read_filtered_log_tail(record.log_path),
+            artifacts={
+                ArtifactKind.SAMPLES: artifact_items(record.output_dir, ArtifactKind.SAMPLES),
+                ArtifactKind.CHECKPOINTS: artifact_items(record.output_dir, ArtifactKind.CHECKPOINTS),
             },
-        }
+        )
 
-    def artifact_path(self, run_id: str, kind: str, name: str) -> Path | None:
+    def artifact_path(self, run_id: str, kind: str | ArtifactKind, name: str) -> Path | None:
         record = self.get(run_id)
-        if record is None or kind not in {"samples", "checkpoints"}:
+        kind = ArtifactKind(kind)
+        if record is None:
             return None
-        path = (record.output_dir / kind / name).resolve()
-        root = (record.output_dir / kind).resolve()
+        path = (record.output_dir / kind.value / name).resolve()
+        root = (record.output_dir / kind.value).resolve()
         if root not in path.parents and path != root:
             return None
         return path if path.exists() and path.is_file() else None

@@ -9,7 +9,6 @@ import torch.nn as nn
 
 from src.diffusion_toybox.diffusion.preconditioning import raw_model
 
-
 CHECKPOINT_SCHEMA_VERSION = 2
 
 
@@ -43,6 +42,9 @@ def load_checkpoint(
     payload = torch.load(Path(path), map_location=map_location)
     if not isinstance(payload, Mapping) or "model" not in payload:
         raise ValueError("Checkpoint must contain a 'model' state dict in the new schema.")
+    schema_version = payload.get("schema_version")
+    if schema_version != CHECKPOINT_SCHEMA_VERSION:
+        raise ValueError(f"Checkpoint schema_version must be {CHECKPOINT_SCHEMA_VERSION}, got {schema_version!r}.")
     raw_model(model).load_state_dict(payload["model"])
     if optimizer is not None and "optimizer" in payload:
         optimizer.load_state_dict(payload["optimizer"])

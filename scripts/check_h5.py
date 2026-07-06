@@ -1,7 +1,8 @@
+import sys
+
 import h5py
 import numpy as np
 from tqdm import tqdm
-import sys
 
 FILE_PATH = "generated_fractals/fractals.h5"
 BATCH_SIZE = 2000 

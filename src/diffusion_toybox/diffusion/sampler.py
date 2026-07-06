@@ -13,12 +13,12 @@ from src.diffusion_toybox.diffusion.preconditioning import (
     raw_model,
     set_router_auxiliary_loss_enabled,
 )
-from src.diffusion_toybox.diffusion.tensors import randn
 from src.diffusion_toybox.diffusion.tensors import (
     ensure_finite_tensor,
     ensure_positive_sigma,
-    ensure_sample_shape,
     ensure_same_shape,
+    ensure_sample_shape,
+    randn,
 )
 
 

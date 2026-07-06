@@ -6,6 +6,7 @@ from dataclasses import fields
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
 from torch.optim.lr_scheduler import LambdaLR
 from torch.utils.data import DataLoader
@@ -15,11 +16,6 @@ from src.diffusion_toybox.data.fractal_dataset import FractalDataset
 from src.diffusion_toybox.diffusion.config import EDMConfig, TorchCompileConfig
 from src.diffusion_toybox.diffusion.trainer import EDMTrainer
 from src.diffusion_toybox.models.transunet import DiffusionTransUNet, TransUNetConfig
-
-try:
-    import numpy as np
-except ImportError:  # pragma: no cover - numpy is listed in requirements.
-    np = None
 
 
 def resolve_device(device: str) -> torch.device:
@@ -33,15 +29,13 @@ def seed_everything(seed: int) -> None:
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
-    if np is not None:
-        np.random.seed(seed % (2**32 - 1))
+    np.random.seed(seed % (2**32 - 1))
 
 
 def seed_worker(worker_id: int) -> None:
     worker_seed = torch.initial_seed() % (2**32)
     random.seed(worker_seed)
-    if np is not None:
-        np.random.seed(worker_seed)
+    np.random.seed(worker_seed)
 
 
 def make_generator(seed: int, device: torch.device | None = None) -> torch.Generator:
@@ -59,6 +53,8 @@ def create_dataloader(config: TrainConfig, device: torch.device) -> DataLoader:
         image_size=config.image_size_square,
         random_horizontal_flip=config.data.random_horizontal_flip,
         random_geometric_augment=config.data.random_geometric_augment,
+        bad_sample_policy=config.data.bad_sample_policy,
+        max_bad_sample_retries=config.data.max_bad_sample_retries,
     )
     if len(dataset) == 0:
         raise RuntimeError("No training images were found. Check paths.data_root or generate the dataset first.")
@@ -201,7 +197,7 @@ def move_optimizer_state_to_device(optimizer: torch.optim.Optimizer, device: tor
 
 
 def sync_optimizer_lrs_from_scheduler(optimizer: torch.optim.Optimizer, scheduler: LambdaLR) -> None:
-    for group, lr in zip(optimizer.param_groups, scheduler.get_last_lr()):
+    for group, lr in zip(optimizer.param_groups, scheduler.get_last_lr(), strict=False):
         group["lr"] = lr
 
 

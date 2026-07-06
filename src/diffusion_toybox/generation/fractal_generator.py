@@ -831,8 +831,8 @@ if njit is not None:
                 dy = (wy - center_y) / scale
                 vx = dx * cos_t + dy * sin_t
                 vy = -dx * sin_t + dy * cos_t
-                px = int(math.floor((vx + 1.0) * 0.5 * size))
-                py = int(math.floor((1.0 - vy) * 0.5 * size))
+                px = math.floor((vx + 1.0) * 0.5 * size)
+                py = math.floor((1.0 - vy) * 0.5 * size)
                 if 0 <= px < size and 0 <= py < size:
                     hist[py, px] += 1.0
                     step_wx = (x - prev_x) / half_x
@@ -887,8 +887,8 @@ else:
                 dy = (wy - center_y) / scale
                 vx = dx * cos_t + dy * sin_t
                 vy = -dx * sin_t + dy * cos_t
-                px = int(math.floor((vx + 1.0) * 0.5 * size))
-                py = int(math.floor((1.0 - vy) * 0.5 * size))
+                px = math.floor((vx + 1.0) * 0.5 * size)
+                py = math.floor((1.0 - vy) * 0.5 * size)
                 if 0 <= px < size and 0 <= py < size:
                     hist[py, px] += 1.0
                     step_wx = (x - prev_x) / half_x

@@ -15,7 +15,7 @@ def set_tf32_enabled(enabled: bool) -> None:
     precision = "tf32" if enabled else "ieee"
     try:
         torch.backends.cuda.matmul.fp32_precision = precision
-        cudnn_conv = getattr(torch.backends.cudnn, "conv")
+        cudnn_conv = torch.backends.cudnn.conv  # type: ignore[attr-defined]
         cudnn_conv.fp32_precision = precision
     except AttributeError:
         torch.backends.cuda.matmul.allow_tf32 = enabled

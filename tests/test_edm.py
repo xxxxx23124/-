@@ -164,8 +164,8 @@ class EDMTests(unittest.TestCase):
             param.data.add_(1.0)
         ema.update(model)
         with ema.average_parameters(model):
-            self.assertFalse(all(torch.equal(a, b) for a, b in zip(original, model.parameters())))
-        for expected, actual in zip([param + 1.0 for param in original], model.parameters()):
+            self.assertFalse(all(torch.equal(a, b) for a, b in zip(original, model.parameters(), strict=False)))
+        for expected, actual in zip([param + 1.0 for param in original], model.parameters(), strict=False):
             self.assertTrue(torch.allclose(expected, actual))
 
     def test_sampler_churn_changes_zero_latents_inside_sigma_range(self) -> None:
@@ -239,8 +239,17 @@ class EDMTests(unittest.TestCase):
             reloaded_optimizer = torch.optim.AdamW(reloaded.parameters(), lr=1.0e-3)
             payload = load_checkpoint(path, reloaded, optimizer=reloaded_optimizer)
         self.assertEqual(payload["extra"]["step"], 3)
-        for left, right in zip(model.parameters(), reloaded.parameters()):
+        for left, right in zip(model.parameters(), reloaded.parameters(), strict=False):
             self.assertTrue(torch.allclose(left, right))
+
+    def test_checkpoint_rejects_schema_mismatch(self) -> None:
+        model = TinyDenoiser()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "old_checkpoint.pt"
+            torch.save({"schema_version": 1, "model": model.state_dict()}, path)
+
+            with self.assertRaisesRegex(ValueError, "schema_version"):
+                load_checkpoint(path, TinyDenoiser())
 
 
 if __name__ == "__main__":

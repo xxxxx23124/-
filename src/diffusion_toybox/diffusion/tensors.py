@@ -109,7 +109,7 @@ def as_batch_sigma(
 
 def unwrap_compiled_module(model: nn.Module) -> nn.Module:
     while hasattr(model, "_orig_mod"):
-        original = getattr(model, "_orig_mod")
+        original = cast(nn.Module, model._orig_mod)
         if original is model:
             break
         model = original

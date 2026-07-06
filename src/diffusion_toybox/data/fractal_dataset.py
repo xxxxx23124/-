@@ -1,15 +1,16 @@
 import os
 import random
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Optional, Sequence, Union
+from typing import Literal
 
 from PIL import Image
 from torch.utils.data import Dataset
 from torchvision import transforms
 
-
 HDF5_IMAGE_DATASET = "images"
 HDF5_EXTENSIONS = (".h5", ".hdf5")
+BadSamplePolicy = Literal["raise", "skip"]
 
 
 class RandomDihedralTransform:
@@ -38,19 +39,27 @@ class FractalDataset(Dataset):
 
     def __init__(
         self,
-        root: Union[str, os.PathLike] = None,
+        root: str | os.PathLike[str] | None = None,
         image_size: int = 128,
-        extensions: Optional[Sequence[str]] = None,
+        extensions: Sequence[str] | None = None,
         hdf5_dataset: str = HDF5_IMAGE_DATASET,
         random_horizontal_flip: bool = True,
         random_geometric_augment: bool = True,
+        bad_sample_policy: BadSamplePolicy = "raise",
+        max_bad_sample_retries: int = 8,
     ):
         super().__init__()
+        if bad_sample_policy not in {"raise", "skip"}:
+            raise ValueError("bad_sample_policy must be 'raise' or 'skip'.")
+        if max_bad_sample_retries < 0:
+            raise ValueError("max_bad_sample_retries must be non-negative.")
         if root is None:
             root = Path(__file__).resolve().parent / "generated_fractals" / "fractals.h5"
         self.root = Path(root)
         self.extensions = tuple(ext.lower() for ext in (extensions or (".png", ".jpg", ".jpeg", ".bmp")))
         self.hdf5_dataset = hdf5_dataset
+        self.bad_sample_policy = bad_sample_policy
+        self.max_bad_sample_retries = max_bad_sample_retries
         self._hdf5_file = None
         self._hdf5_length = 0
         self._uses_hdf5 = self.root.suffix.lower() in HDF5_EXTENSIONS
@@ -60,7 +69,7 @@ class FractalDataset(Dataset):
 
         transform_steps = [
             transforms.Lambda(
-                lambda img: img if img.size == (image_size, image_size) 
+                lambda img: img if img.size == (image_size, image_size)
                 else transforms.functional.resize(img, (image_size, image_size))
             )
         ]
@@ -80,19 +89,16 @@ class FractalDataset(Dataset):
 
     def _scan_images(self, root: Path) -> list[Path]:
         if not root.exists():
-            print(f"Warning: fractal image folder not found: {root}")
-            return []
+            raise FileNotFoundError(f"Fractal image folder not found: {root}")
         return sorted(path for path in root.rglob("*") if path.suffix.lower() in self.extensions)
 
     def _read_hdf5_length(self, path: Path, dataset_name: str) -> int:
         if not path.exists():
-            print(f"Warning: fractal HDF5 file not found: {path}")
-            return 0
+            raise FileNotFoundError(f"Fractal HDF5 file not found: {path}")
         h5py = self._import_h5py()
         with h5py.File(path, "r") as hdf5_file:
             if dataset_name not in hdf5_file:
-                print(f"Warning: HDF5 dataset {dataset_name!r} not found in: {path}")
-                return 0
+                raise KeyError(f"HDF5 dataset {dataset_name!r} not found in: {path}")
             dataset = hdf5_file[dataset_name]
             if dataset.ndim != 4 or dataset.shape[-1] != 3:
                 raise ValueError(f"Expected HDF5 images shaped (N, H, W, 3), got {dataset.shape}.")
@@ -140,24 +146,50 @@ class FractalDataset(Dataset):
             return self._hdf5_length
         return len(self.image_paths)
 
-    def __getitem__(self, idx):
+    def _source_for_index(self, idx: int) -> str:
+        if self._uses_hdf5:
+            return f"{self.root}:{idx}"
+        if 0 <= idx < len(self.image_paths):
+            return str(self.image_paths[idx])
+        return f"{self.root}:{idx}"
+
+    def _load_image(self, idx: int) -> Image.Image:
+        if idx < 0 or idx >= len(self):
+            raise IndexError(f"Sample index {idx} is out of range for dataset of length {len(self)}.")
+        if self._uses_hdf5:
+            hdf5_file = self._get_hdf5_file()
+            image_array = hdf5_file[self.hdf5_dataset][idx]
+            return Image.fromarray(image_array).convert("RGB")
+
+        path = self.image_paths[idx]
+        with Image.open(path) as image_file:
+            return image_file.convert("RGB")
+
+    def _transform_sample(self, idx: int):
+        try:
+            return self.transform(self._load_image(idx))
+        except Exception as exc:
+            source = self._source_for_index(idx)
+            raise RuntimeError(f"Failed to load fractal sample {source}: {exc}") from exc
+
+    def __getitem__(self, idx: int):
         if len(self) == 0:
             raise RuntimeError(f"No images found in {self.root}. Run fractal_generator.py first.")
 
-        try:
-            if self._uses_hdf5:
-                hdf5_file = self._get_hdf5_file()
-                image_array = hdf5_file[self.hdf5_dataset][idx]
-                image = Image.fromarray(image_array).convert("RGB")
-            else:
-                path = self.image_paths[idx]
-                with Image.open(path) as image_file:
-                    image = image_file.convert("RGB")
-            return self.transform(image)
-        except Exception as exc:
-            source = f"{self.root}:{idx}" if self._uses_hdf5 else str(self.image_paths[idx])
-            print(f"Error loading image: {source}, Error: {exc}")
-            return self.__getitem__((idx + 1) % len(self))
+        if self.bad_sample_policy == "raise":
+            return self._transform_sample(idx)
+
+        last_error: RuntimeError | None = None
+        for attempt in range(self.max_bad_sample_retries + 1):
+            candidate = (idx + attempt) % len(self)
+            try:
+                return self._transform_sample(candidate)
+            except RuntimeError as exc:
+                last_error = exc
+                print(f"Skipping bad fractal sample: {exc}", flush=True)
+        raise RuntimeError(
+            f"Failed to load sample {idx} after {self.max_bad_sample_retries + 1} attempts."
+        ) from last_error
 
 
 if __name__ == "__main__":

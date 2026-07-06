@@ -1,12 +1,12 @@
-from dataclasses import dataclass
 import math
+from dataclasses import dataclass
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
 from src.diffusion_toybox.config.loader import load_train_config_dict
-
 
 _TRAIN_DEFAULTS = load_train_config_dict()
 _DATA_DEFAULTS = _TRAIN_DEFAULTS["data"]
@@ -1272,7 +1272,7 @@ class BottleneckTransformerStage(nn.Module):
             cnn_tokens = x_feat.flatten(2).transpose(1, 2).contiguous()
             state_tokens = cnn_tokens
 
-            for layer, cross_layer in zip(self.layers, self.cross_layers):
+            for layer, cross_layer in zip(self.layers, self.cross_layers, strict=False):
                 state_tokens = layer(state_tokens, sigma_emb_in, height=H, width=W)
                 state_tokens = cross_layer(
                     cnn_tokens=cnn_tokens,
@@ -1390,7 +1390,7 @@ class DiffusionTransUNet(nn.Module):
         self.skip_channels: list[int] = []
 
         current_channels = c.stem_channels
-        for level, (res_channels, num_blocks) in enumerate(zip(c.encoder_channels, c.encoder_blocks)):
+        for level, (res_channels, num_blocks) in enumerate(zip(c.encoder_channels, c.encoder_blocks, strict=False)):
             attn_heads = c.encoder_attn_heads if level in c.encoder_attn_levels else None
             stage = AttentiveDualPathStage(
                 in_channels=current_channels,
@@ -1432,7 +1432,7 @@ class DiffusionTransUNet(nn.Module):
 
         current_channels = c.bottleneck_channels
         for level, (skip_channels, res_channels, num_blocks) in enumerate(
-                zip(reversed(self.skip_channels), decoder_channels, c.decoder_blocks)
+                zip(reversed(self.skip_channels), decoder_channels, c.decoder_blocks, strict=False)
         ):
             self.upsamples.append(
                 PixelShuffleUpsampleLayer(current_channels, res_channels, dense_inc=0, factory=factory)
@@ -1529,7 +1529,7 @@ class DiffusionTransUNet(nn.Module):
                 )
             current_channels = c.encoder_channels[level + 1] if level < num_stages - 1 else c.bottleneck_channels
 
-        for level, (res_channels, num_blocks) in enumerate(zip(decoder_channels, c.decoder_blocks)):
+        for level, (res_channels, num_blocks) in enumerate(zip(decoder_channels, c.decoder_blocks, strict=False)):
             if level not in c.decoder_attn_levels:
                 continue
             self._validate_attention_width(
@@ -1577,7 +1577,7 @@ class DiffusionTransUNet(nn.Module):
         x = self.stem(x, sigma_emb)
 
         skips = []
-        for stage, downsample in zip(self.encoder_stages, self.downsamples):
+        for stage, downsample in zip(self.encoder_stages, self.downsamples, strict=False):
             x = stage(x, sigma_emb)
             skips.append(x)
             x = downsample(x, sigma_emb)
@@ -1588,7 +1588,7 @@ class DiffusionTransUNet(nn.Module):
                 self.upsamples,
                 self.fusions,
                 self.decoder_stages,
-                reversed(skips)
+                reversed(skips), strict=False
         ):
             x = upsample(x, sigma_emb)
             x = torch.cat([x, skip], dim=1)

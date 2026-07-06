@@ -1,17 +1,20 @@
 from __future__ import annotations
 
-import tempfile
 import gc
+import json
+import tempfile
 import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
 from src.diffusion_toybox.config import default_train_config
 from src.diffusion_toybox.web.app import app
+from src.diffusion_toybox.web.contracts import RunStatus
 from src.diffusion_toybox.web.runs import RunManager, RunRecord, RunStore
 
 
@@ -48,7 +51,7 @@ class WebTests(unittest.TestCase):
             store = RunStore(Path(tmp) / "runs.sqlite3")
             record = RunRecord(
                 run_id="run_1",
-                status="running",
+                status=RunStatus.RUNNING,
                 pid=123,
                 created_at=1.0,
                 updated_at=1.0,
@@ -59,10 +62,11 @@ class WebTests(unittest.TestCase):
                 config=default_train_config().as_plain_dict(),
             )
             store.upsert(record)
-            store.update_status("run_1", "finished", exit_code=0)
+            store.update_status("run_1", RunStatus.FINISHED, exit_code=0)
             restored = store.get("run_1")
             self.assertIsNotNone(restored)
-            self.assertEqual(restored.status, "finished")
+            assert restored is not None
+            self.assertEqual(restored.status, RunStatus.FINISHED)
             self.assertEqual(store.list()[0].run_id, "run_1")
             del restored
             del store
@@ -76,7 +80,7 @@ class WebTests(unittest.TestCase):
             output_dir = Path(tmp) / "run_1"
             record = RunRecord(
                 run_id="run_1",
-                status="running",
+                status=RunStatus.RUNNING,
                 pid=123,
                 created_at=1.0,
                 updated_at=1.0,
@@ -112,7 +116,7 @@ class WebTests(unittest.TestCase):
             config["paths"]["output_dir"] = str(output_dir)
             record = RunRecord(
                 run_id="run_1",
-                status="stopped",
+                status=RunStatus.STOPPED,
                 pid=None,
                 created_at=1.0,
                 updated_at=2.0,
@@ -132,8 +136,9 @@ class WebTests(unittest.TestCase):
                 resumed = manager.resume("run_1")
 
             self.assertIsNotNone(resumed)
+            assert resumed is not None
             self.assertEqual(resumed.run_id, "run_1")
-            self.assertEqual(resumed.status, "running")
+            self.assertEqual(resumed.status, RunStatus.RUNNING)
             self.assertEqual(resumed.pid, 456)
             self.assertEqual(Path(resumed.config["paths"]["output_dir"]), output_dir)
             self.assertTrue(str(resumed.config["paths"]["resume"]).endswith("latest.pt"))
@@ -149,7 +154,7 @@ class WebTests(unittest.TestCase):
             output_dir = Path(tmp) / "run_1"
             record = RunRecord(
                 run_id="run_1",
-                status="stopped",
+                status=RunStatus.STOPPED,
                 pid=None,
                 created_at=1.0,
                 updated_at=2.0,
@@ -164,6 +169,116 @@ class WebTests(unittest.TestCase):
             manager = RunManager(store)
             with self.assertRaises(ValueError):
                 manager.resume("run_1")
+            del manager
+            del store
+            gc.collect()
+            time.sleep(0.1)
+
+    def test_run_store_migrates_unknown_status_to_orphaned(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "runs.sqlite3"
+            store = RunStore(db_path)
+            config = default_train_config().as_plain_dict()
+            with store.connection() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO runs (
+                        run_id, status, pid, created_at, updated_at, output_dir,
+                        config_path, log_path, event_path, config_json, exit_code, error
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        "run_1",
+                        "unknown",
+                        123,
+                        1.0,
+                        1.0,
+                        str(Path(tmp) / "run_1"),
+                        str(Path(tmp) / "run_1" / "config.yaml"),
+                        str(Path(tmp) / "run_1" / "train.log"),
+                        str(Path(tmp) / "run_1" / "events.jsonl"),
+                        json.dumps(config),
+                        None,
+                        None,
+                    ),
+                )
+
+            migrated_store = RunStore(db_path)
+            restored = migrated_store.get("run_1")
+
+            self.assertIsNotNone(restored)
+            assert restored is not None
+            self.assertEqual(restored.status, RunStatus.ORPHANED)
+            del restored
+            del migrated_store
+            del store
+            gc.collect()
+            time.sleep(0.1)
+
+    def test_run_store_rejects_corrupt_config_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = RunStore(Path(tmp) / "runs.sqlite3")
+            with store.connection() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO runs (
+                        run_id, status, pid, created_at, updated_at, output_dir,
+                        config_path, log_path, event_path, config_json, exit_code, error
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        "run_1",
+                        RunStatus.FINISHED.value,
+                        None,
+                        1.0,
+                        1.0,
+                        str(Path(tmp) / "run_1"),
+                        str(Path(tmp) / "run_1" / "config.yaml"),
+                        str(Path(tmp) / "run_1" / "train.log"),
+                        str(Path(tmp) / "run_1" / "events.jsonl"),
+                        "{not json",
+                        0,
+                        None,
+                    ),
+                )
+
+            with self.assertRaisesRegex(ValueError, "invalid config_json"):
+                store.get("run_1")
+            del store
+            gc.collect()
+            time.sleep(0.1)
+
+    def test_run_manager_stop_records_graceful_stop_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = RunStore(Path(tmp) / "runs.sqlite3")
+            manager = RunManager(store)
+            output_dir = Path(tmp) / "run_1"
+            record = RunRecord(
+                run_id="run_1",
+                status=RunStatus.RUNNING,
+                pid=123,
+                created_at=1.0,
+                updated_at=1.0,
+                output_dir=output_dir,
+                config_path=output_dir / "web" / "config.yaml",
+                log_path=output_dir / "web" / "train.log",
+                event_path=output_dir / "events.jsonl",
+                config=default_train_config().as_plain_dict(),
+            )
+            store.upsert(record)
+            fake_process = SimpleNamespace(poll=lambda: None)
+            manager.processes["run_1"] = cast(Any, fake_process)
+
+            with patch("src.diffusion_toybox.web.runs.request_graceful_stop", side_effect=RuntimeError("boom")):
+                updated = manager.stop("run_1")
+
+            self.assertIsNotNone(updated)
+            assert updated is not None
+            self.assertEqual(updated.status, RunStatus.STOPPING)
+            self.assertEqual(updated.error, "boom")
+            del updated
             del manager
             del store
             gc.collect()

@@ -17,7 +17,6 @@ from src.diffusion_toybox.config.models import (
 )
 from src.diffusion_toybox.config.schema import iter_field_keys
 
-
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 
 

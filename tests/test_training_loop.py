@@ -12,7 +12,12 @@ from src.diffusion_toybox.diffusion.config import EDMConfig, TorchCompileConfig
 from src.diffusion_toybox.diffusion.trainer import EDMTrainer
 from src.diffusion_toybox.training.events import JsonlEventSink
 from src.diffusion_toybox.training.factory import create_scheduler
-from src.diffusion_toybox.training.loop import TrainingComponents, TrainingEngine, TrainingWorkspace, append_jsonl
+from src.diffusion_toybox.training.loop import (
+    TrainingComponents,
+    TrainingEngine,
+    TrainingWorkspace,
+    append_jsonl,
+)
 
 
 class TinyDenoiser(torch.nn.Module):
@@ -182,6 +187,46 @@ class TrainingLoopTests(unittest.TestCase):
             self.assertTrue((workspace.samples_dir / "sample_step_00000001_cmd123.png").exists())
             event_text = workspace.events_path.read_text(encoding="utf-8")
             self.assertIn('"manual": true', event_text)
+
+    def test_bad_control_commands_emit_errors_without_stopping_training(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = tiny_config(Path(tmp) / "run")
+            payload = config.as_plain_dict()
+            payload["data"]["total_steps"] = 1
+            config = TrainConfig.from_mapping(payload)
+            workspace = TrainingWorkspace.from_config(config)
+            workspace.prepare(config)
+            workspace.control_path.write_text('{bad json\n[]\n{"type": "bogus", "id": "bad"}\n', encoding="utf-8")
+
+            images = torch.zeros(4, 3, 8, 8)
+            dataloader = DataLoader(TensorDataset(images), batch_size=2)
+            model = TinyDenoiser()
+            optimizer = torch.optim.AdamW(model.parameters(), lr=config.optimizer.lr)
+            edm_config = EDMConfig(
+                gradient_accumulation_steps=1,
+                ema_decay=None,
+                torch_compile=TorchCompileConfig(enabled=False),
+                channels_last=False,
+            )
+            trainer = EDMTrainer(model, optimizer, edm_config, device=torch.device("cpu"))
+            scheduler = create_scheduler(optimizer, config)
+            components = TrainingComponents(
+                dataloader=dataloader,
+                model=model,
+                optimizer=optimizer,
+                trainer=trainer,
+                scheduler=scheduler,
+                device=torch.device("cpu"),
+            )
+            events = JsonlEventSink(workspace.events_path, echo=False)
+
+            TrainingEngine(config, workspace, components, events).run()
+
+            event_text = workspace.events_path.read_text(encoding="utf-8")
+            self.assertIn('"type": "control_error"', event_text)
+            self.assertIn("JSONDecodeError", event_text)
+            self.assertIn("Unsupported control command", event_text)
+            self.assertIn('"type": "finished"', event_text)
 
 
 if __name__ == "__main__":

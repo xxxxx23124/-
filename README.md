@@ -98,9 +98,21 @@ python ../main.py web
 - `web/launch_config.yaml`：Web 启动该 run 的配置。
 - `web/train.log`：训练 stdout/stderr。
 
+## 行为约定
+
+- 数据集默认采用 fail-fast 策略：坏图片、缺失 HDF5 或损坏样本会直接报错并指出来源。需要跳过坏样本时，设置 `data.bad_sample_policy: skip` 和 `data.max_bad_sample_retries`。
+- `runtime.compile_fallback_to_eager` 默认是 `false`，`torch.compile` 初始化失败会直接暴露；显式设为 `true` 才允许回退到 eager，并在 setup event 中记录跳过原因。
+- Web run 状态使用固定枚举；后端重启后仍可能存在但已脱离当前管理器的 run 会显示为 `orphaned`。
+
 ## 测试
 
-Python 测试：
+统一质量检查：
+
+```bash
+python scripts/check_quality.py
+```
+
+该脚本运行 ruff、mypy、Python unittest 和前端 build。也可以单独运行 Python 测试：
 
 ```bash
 python -m unittest discover -s tests

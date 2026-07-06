@@ -3,7 +3,11 @@ from __future__ import annotations
 import argparse
 import json
 
-from src.diffusion_toybox.config import TrainConfig, default_train_config, save_train_config
+from src.diffusion_toybox.config import (
+    TrainConfig,
+    default_train_config,
+    save_train_config,
+)
 from src.diffusion_toybox.training.train import train
 
 

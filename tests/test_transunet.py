@@ -4,7 +4,12 @@ import unittest
 
 import torch
 
-from src.diffusion_toybox.models.transunet import DiffusionTransUNet, RoPE2D, SigmaCondConv2d, TransUNetConfig
+from src.diffusion_toybox.models.transunet import (
+    DiffusionTransUNet,
+    RoPE2D,
+    SigmaCondConv2d,
+    TransUNetConfig,
+)
 
 
 def tiny_transunet_config(*, collect_router_auxiliary_loss: bool = False) -> TransUNetConfig:

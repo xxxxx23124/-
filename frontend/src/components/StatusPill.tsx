@@ -5,7 +5,7 @@ const STATUS_LABEL: Record<string, string> = {
   finished: "已完成",
   failed: "失败",
   interrupted: "已中断",
-  unknown: "未知",
+  orphaned: "孤立",
 };
 
 export function StatusPill({ status }: { status: string }) {
