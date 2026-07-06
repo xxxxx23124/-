@@ -4,7 +4,7 @@ import unittest
 
 import torch
 
-from src.diffusion_toybox.models.transunet import DiffusionTransUNet, SigmaCondConv2d, TransUNetConfig
+from src.diffusion_toybox.models.transunet import DiffusionTransUNet, RoPE2D, SigmaCondConv2d, TransUNetConfig
 
 
 def tiny_transunet_config(*, collect_router_auxiliary_loss: bool = False) -> TransUNetConfig:
@@ -89,6 +89,20 @@ class TransUNetTests(unittest.TestCase):
         self.assertEqual(tuple(router_loss.shape), ())
         self.assertTrue(torch.isfinite(ortho_loss))
         self.assertTrue(torch.isfinite(router_loss))
+
+    def test_structural_invariants_raise_explicit_errors(self) -> None:
+        with self.assertRaisesRegex(ValueError, "dim must be 4"):
+            RoPE2D(dim=6)
+        with self.assertRaisesRegex(ValueError, "in_channels must be divisible"):
+            SigmaCondConv2d(
+                in_channels=3,
+                out_channels=4,
+                sigma_emb_dim=8,
+                kernel_size=3,
+                groups=2,
+            )
+        with self.assertRaisesRegex(ValueError, "in_channels should be 3"):
+            DiffusionTransUNet(in_channels=1, config=tiny_transunet_config())
 
 
 if __name__ == "__main__":

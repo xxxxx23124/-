@@ -5,7 +5,16 @@ import torch.nn as nn
 
 from src.diffusion_toybox.diffusion.config import EDMConfig
 from src.diffusion_toybox.diffusion.preconditioning import as_edm_precond, raw_model
-from src.diffusion_toybox.diffusion.tensors import append_dims, as_batch_sigma, randn
+from src.diffusion_toybox.diffusion.tensors import (
+    append_dims,
+    as_batch_sigma,
+    ensure_finite_scalar,
+    ensure_finite_tensor,
+    ensure_image_batch,
+    ensure_positive_sigma,
+    ensure_same_shape,
+    randn,
+)
 
 
 def use_ortho_auxiliary_loss(config: EDMConfig) -> bool:
@@ -26,7 +35,7 @@ def sample_training_sigmas(
     sigmas = (rnd * config.p_std + config.p_mean).exp()
     if config.clamp_training_sigmas:
         sigmas = sigmas.clamp(config.sigma_min, config.sigma_max)
-    return sigmas
+    return ensure_positive_sigma("training sigmas", sigmas)
 
 
 def edm_loss(
@@ -42,7 +51,7 @@ def edm_loss(
     config = config or (precond.config if precond is not None else EDMConfig())
     config.validate()
 
-    images = images.float()
+    images = ensure_image_batch("images", images.float())
     if sigmas is None:
         sigmas = sample_training_sigmas(
             images.shape[0],
@@ -58,15 +67,21 @@ def edm_loss(
         noise = randn(images.shape, device=images.device, dtype=images.dtype, generator=generator)
     else:
         noise = noise.to(device=images.device, dtype=images.dtype)
+    ensure_same_shape("noise", noise, images, expected_name="images")
+    ensure_finite_tensor("noise", noise)
 
     sigma_img = append_dims(sigmas, images.ndim)
     noisy_images = images + noise * sigma_img
     denoised = denoiser(noisy_images, sigmas)
+    if not torch.is_tensor(denoised):
+        raise TypeError("denoiser output must be a Tensor.")
+    ensure_same_shape("denoiser output", denoised, images, expected_name="images")
+    ensure_finite_tensor("denoiser output", denoised)
 
     sigma_data = torch.as_tensor(config.sigma_data, device=images.device, dtype=images.dtype)
     weight = (sigma_img.square() + sigma_data.square()) / (sigma_img * sigma_data).square()
     per_sample_loss = (weight * (denoised - images).square()).flatten(1).mean(dim=1)
-    loss = per_sample_loss.mean()
+    loss = ensure_finite_scalar("denoising_loss", per_sample_loss.mean())
 
     logs = {
         "denoising_loss": loss.detach(),
@@ -87,15 +102,23 @@ def get_auxiliary_losses(
     total = torch.zeros((), device=device, dtype=dtype)
     logs: dict[str, torch.Tensor] = {}
 
-    if use_ortho_auxiliary_loss(config) and hasattr(raw, "get_ortho_auxiliary_loss"):
-        ortho_loss = raw.get_ortho_auxiliary_loss()
+    ortho_loss_fn = getattr(raw, "get_ortho_auxiliary_loss", None)
+    if use_ortho_auxiliary_loss(config) and callable(ortho_loss_fn):
+        ortho_loss = ortho_loss_fn()
         if ortho_loss is not None:
+            if not torch.is_tensor(ortho_loss):
+                raise TypeError("ortho auxiliary loss must be a Tensor.")
+            ensure_finite_scalar("ortho auxiliary loss", ortho_loss)
             total = total + ortho_loss
             logs["ortho_auxiliary_loss"] = ortho_loss.detach()
 
-    if config.use_router_auxiliary_loss and hasattr(raw, "get_router_auxiliary_loss"):
-        router_loss = raw.get_router_auxiliary_loss()
+    router_loss_fn = getattr(raw, "get_router_auxiliary_loss", None)
+    if config.use_router_auxiliary_loss and callable(router_loss_fn):
+        router_loss = router_loss_fn()
         if router_loss is not None:
+            if not torch.is_tensor(router_loss):
+                raise TypeError("router auxiliary loss must be a Tensor.")
+            ensure_finite_scalar("router auxiliary loss", router_loss)
             total = total + router_loss
             logs["router_auxiliary_loss"] = router_loss.detach()
 

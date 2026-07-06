@@ -6,12 +6,13 @@ from typing import Any
 import torch
 import torch.nn as nn
 
-from src.diffusion_toybox.diffusion.config import EDMConfig
+from src.diffusion_toybox.diffusion.config import EDMConfig, TorchCompileConfig
 from src.diffusion_toybox.diffusion.ema import EMAModel
 from src.diffusion_toybox.diffusion.losses import edm_loss, get_auxiliary_losses
 from src.diffusion_toybox.diffusion.preconditioning import EDMPrecond, raw_model, set_router_auxiliary_loss_enabled
 from src.diffusion_toybox.diffusion.runtime import compile_model_for_edm, set_tf32_enabled, to_channels_last_4d
 from src.diffusion_toybox.diffusion.sampler import maybe_ema_context, sample_edm
+from src.diffusion_toybox.diffusion.tensors import ensure_image_batch
 
 
 class EDMTrainer:
@@ -43,11 +44,14 @@ class EDMTrainer:
         if self.config.channels_last:
             to_channels_last_4d(self.model)
         set_tf32_enabled(self.config.allow_tf32)
+        torch_compile_config = self.config.torch_compile
+        if not isinstance(torch_compile_config, TorchCompileConfig):
+            raise TypeError("torch_compile must resolve to a TorchCompileConfig.")
 
         set_router_auxiliary_loss_enabled(self.model, self.config.use_router_auxiliary_loss)
         self.forward_denoiser, self.torch_compile_enabled, self.torch_compile_skip_reason = compile_model_for_edm(
             self.denoiser,
-            self.config.torch_compile,
+            torch_compile_config,
         )
         self.ema = EMAModel(self.model, self.config.ema_decay) if self.config.ema_decay is not None else None
         self.optimizer.zero_grad(set_to_none=True)
@@ -85,7 +89,7 @@ class EDMTrainer:
         )
         if self.config.channels_last:
             images = images.contiguous(memory_format=torch.channels_last)
-        return images
+        return ensure_image_batch("batch images", images)
 
     def train_batch(
         self,

@@ -14,6 +14,12 @@ from src.diffusion_toybox.diffusion.preconditioning import (
     set_router_auxiliary_loss_enabled,
 )
 from src.diffusion_toybox.diffusion.tensors import randn
+from src.diffusion_toybox.diffusion.tensors import (
+    ensure_finite_tensor,
+    ensure_positive_sigma,
+    ensure_sample_shape,
+    ensure_same_shape,
+)
 
 
 def edm_sigma_schedule(
@@ -47,6 +53,7 @@ def sample_edm(
     precond_model = as_edm_precond(model)
     config = config or (precond_model.config if precond_model is not None else EDMConfig())
     config.validate()
+    shape = ensure_sample_shape(shape)
     if precond_model is not None:
         precond_model.config = config
         denoiser = model
@@ -65,11 +72,13 @@ def sample_edm(
 
     try:
         sigmas = edm_sigma_schedule(config, device=device, dtype=dtype, num_steps=num_steps)
+        ensure_finite_tensor("sampling sigmas", sigmas)
+        ensure_positive_sigma("sampling sigmas", sigmas[:-1])
         if latents is None:
             x = randn(shape, device=device, dtype=dtype, generator=generator) * sigmas[0]
         else:
-            if tuple(latents.shape) != tuple(shape):
-                raise ValueError(f"latents shape must be {shape}, got {tuple(latents.shape)}.")
+            ensure_same_shape("latents", latents, shape, expected_name="sample")
+            ensure_finite_tensor("latents", latents)
             x = latents.to(device=device, dtype=dtype) * sigmas[0]
 
         batch_size = shape[0]
@@ -89,12 +98,25 @@ def sample_edm(
 
             sigma_hat_batch = sigma_hat.expand(batch_size)
             denoised = denoiser(x_hat, sigma_hat_batch)
+            if not torch.is_tensor(denoised):
+                raise TypeError("denoiser output must be a Tensor.")
+            ensure_same_shape("denoiser output", denoised, x_hat, expected_name="x_hat")
+            ensure_finite_tensor("denoiser output", denoised)
             d_cur = (x_hat - denoised) / sigma_hat
             x_euler = x_hat + (sigma_next - sigma_hat) * d_cur
 
             if sigma_next > 0:
                 sigma_next_batch = sigma_next.expand(batch_size)
                 denoised_next = denoiser(x_euler, sigma_next_batch)
+                if not torch.is_tensor(denoised_next):
+                    raise TypeError("denoiser output must be a Tensor.")
+                ensure_same_shape(
+                    "denoiser output",
+                    denoised_next,
+                    x_euler,
+                    expected_name="x_euler",
+                )
+                ensure_finite_tensor("denoiser output", denoised_next)
                 d_next = (x_euler - denoised_next) / sigma_next
                 x = x_hat + (sigma_next - sigma_hat) * (0.5 * d_cur + 0.5 * d_next)
             else:
@@ -102,7 +124,7 @@ def sample_edm(
 
         if clamp:
             x = x.clamp(-1.0, 1.0)
-        return x
+        return ensure_finite_tensor("samples", x)
     finally:
         state_module.train(was_training)
         restore_router_enabled = config.use_router_auxiliary_loss

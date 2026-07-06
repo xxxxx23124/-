@@ -3,6 +3,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from typing import cast
 
 import torch
 
@@ -28,6 +29,16 @@ class DirectZeroDenoiser(torch.nn.Module):
         return torch.zeros_like(x)
 
 
+class WrongShapeDenoiser(torch.nn.Module):
+    def forward(self, x: torch.Tensor, sigma: torch.Tensor) -> torch.Tensor:
+        return x[:, :, :, :1]
+
+
+class HugeDenoiser(torch.nn.Module):
+    def forward(self, x: torch.Tensor, sigma: torch.Tensor) -> torch.Tensor:
+        return torch.full_like(x, 1.0e20)
+
+
 class RecordingDenoiser(torch.nn.Module):
     def __init__(self, value: float = 2.0) -> None:
         super().__init__()
@@ -51,6 +62,14 @@ class IdentityDenoiser(torch.nn.Module):
 
 
 class EDMTests(unittest.TestCase):
+    def test_config_rejects_invalid_churn_settings_on_construction(self) -> None:
+        with self.assertRaisesRegex(ValueError, "s_churn"):
+            EDMConfig(s_churn=-1.0)
+        with self.assertRaisesRegex(ValueError, "s_min"):
+            EDMConfig(s_min=2.0, s_max=1.0)
+        with self.assertRaisesRegex(ValueError, "s_noise"):
+            EDMConfig(s_noise=-1.0)
+
     def test_sigma_schedule_includes_terminal_zero(self) -> None:
         config = EDMConfig(num_steps=4)
         sigmas = edm_sigma_schedule(config, torch.device("cpu"))
@@ -94,10 +113,48 @@ class EDMTests(unittest.TestCase):
         expected = c_skip * x + c_out * 2.0
 
         self.assertTrue(torch.allclose(out, expected))
-        self.assertIsNotNone(raw.inputs)
-        self.assertIsNotNone(raw.sigmas)
-        self.assertTrue(torch.allclose(raw.inputs, c_in * x))
-        self.assertTrue(torch.allclose(raw.sigmas, sigmas.log() / 4.0))
+        raw_inputs = raw.inputs
+        raw_sigmas = raw.sigmas
+        if raw_inputs is None or raw_sigmas is None:
+            self.fail("RecordingDenoiser did not record its inputs.")
+        self.assertTrue(torch.allclose(raw_inputs, c_in * x))
+        self.assertTrue(torch.allclose(raw_sigmas, sigmas.log() / 4.0))
+
+    def test_loss_rejects_invalid_sigma_values(self) -> None:
+        config = EDMConfig(torch_compile=TorchCompileConfig(enabled=False))
+        images = torch.zeros(2, 3, 2, 2)
+        noise = torch.zeros_like(images)
+
+        with self.assertRaisesRegex(ValueError, "sigma"):
+            edm_loss(DirectZeroDenoiser(), images, config, sigmas=torch.tensor([0.0, 1.0]), noise=noise)
+
+    def test_loss_rejects_sigma_batch_length_mismatch(self) -> None:
+        config = EDMConfig(torch_compile=TorchCompileConfig(enabled=False))
+        images = torch.zeros(2, 3, 2, 2)
+
+        with self.assertRaisesRegex(ValueError, "2 values"):
+            edm_loss(DirectZeroDenoiser(), images, config, sigmas=torch.ones(3), noise=torch.zeros_like(images))
+
+    def test_loss_rejects_noise_shape_mismatch(self) -> None:
+        config = EDMConfig(torch_compile=TorchCompileConfig(enabled=False))
+        images = torch.zeros(2, 3, 2, 2)
+
+        with self.assertRaisesRegex(ValueError, "noise shape"):
+            edm_loss(DirectZeroDenoiser(), images, config, sigmas=torch.ones(2), noise=torch.zeros(2, 3, 4, 4))
+
+    def test_loss_rejects_wrong_shape_denoiser_output(self) -> None:
+        config = EDMConfig(torch_compile=TorchCompileConfig(enabled=False))
+        images = torch.zeros(2, 3, 2, 2)
+
+        with self.assertRaisesRegex(ValueError, "denoiser output shape"):
+            edm_loss(WrongShapeDenoiser(), images, config, sigmas=torch.ones(2), noise=torch.zeros_like(images))
+
+    def test_loss_rejects_nonfinite_scalar_loss(self) -> None:
+        config = EDMConfig(torch_compile=TorchCompileConfig(enabled=False))
+        images = torch.zeros(2, 3, 2, 2)
+
+        with self.assertRaisesRegex(ValueError, "denoising_loss"):
+            edm_loss(HugeDenoiser(), images, config, sigmas=torch.ones(2), noise=torch.zeros_like(images))
 
     def test_ema_copy_restore(self) -> None:
         model = TinyDenoiser()
@@ -129,8 +186,8 @@ class EDMTests(unittest.TestCase):
             s_noise=1.0,
             torch_compile=TorchCompileConfig(enabled=False),
         )
-        latents = torch.zeros(1, 3, 2, 2)
-        shape = tuple(latents.shape)
+        shape: tuple[int, int, int, int] = (1, 3, 2, 2)
+        latents = torch.zeros(shape)
         without_churn = sample_edm(IdentityDenoiser(), shape, base, device="cpu", latents=latents, num_steps=1)
         with_churn = sample_edm(
             IdentityDenoiser(),
@@ -144,6 +201,33 @@ class EDMTests(unittest.TestCase):
 
         self.assertTrue(torch.allclose(without_churn, torch.zeros_like(without_churn)))
         self.assertGreater(float(with_churn.abs().sum()), 0.0)
+
+    def test_sampler_rejects_invalid_sample_shape(self) -> None:
+        config = EDMConfig(torch_compile=TorchCompileConfig(enabled=False))
+        bad_shape = cast(tuple[int, int, int, int], (1, 3, 2))
+
+        with self.assertRaisesRegex(ValueError, "4D NCHW"):
+            sample_edm(IdentityDenoiser(), bad_shape, config, device="cpu")
+
+    def test_sampler_rejects_latents_shape_mismatch(self) -> None:
+        config = EDMConfig(torch_compile=TorchCompileConfig(enabled=False))
+        shape: tuple[int, int, int, int] = (1, 3, 2, 2)
+
+        with self.assertRaisesRegex(ValueError, "latents shape"):
+            sample_edm(
+                IdentityDenoiser(),
+                shape,
+                config,
+                device="cpu",
+                latents=torch.zeros(1, 3, 2, 3),
+            )
+
+    def test_sampler_rejects_wrong_shape_denoiser_output(self) -> None:
+        config = EDMConfig(num_steps=1, torch_compile=TorchCompileConfig(enabled=False))
+        shape: tuple[int, int, int, int] = (1, 3, 2, 2)
+
+        with self.assertRaisesRegex(ValueError, "denoiser output shape"):
+            sample_edm(WrongShapeDenoiser(), shape, config, device="cpu")
 
     def test_checkpoint_roundtrip(self) -> None:
         model = TinyDenoiser()

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import platform
 import warnings
-from typing import Any
+from typing import Any, cast
 
 import torch
 import torch.nn as nn
@@ -15,7 +15,8 @@ def set_tf32_enabled(enabled: bool) -> None:
     precision = "tf32" if enabled else "ieee"
     try:
         torch.backends.cuda.matmul.fp32_precision = precision
-        torch.backends.cudnn.conv.fp32_precision = precision
+        cudnn_conv = getattr(torch.backends.cudnn, "conv")
+        cudnn_conv.fp32_precision = precision
     except AttributeError:
         torch.backends.cuda.matmul.allow_tf32 = enabled
         torch.backends.cudnn.allow_tf32 = enabled
@@ -23,15 +24,16 @@ def set_tf32_enabled(enabled: bool) -> None:
 
 def to_channels_last_4d(module: nn.Module) -> None:
     with torch.no_grad():
-        for tensor in module.parameters():
-            if tensor.ndim == 4:
-                tensor.data = tensor.data.contiguous(memory_format=torch.channels_last)
-            if tensor.grad is not None and tensor.grad.ndim == 4:
-                tensor.grad.data = tensor.grad.data.contiguous(memory_format=torch.channels_last)
+        for param in module.parameters():
+            if param.ndim == 4:
+                param.data = param.data.contiguous(memory_format=torch.channels_last)
+            grad = param.grad
+            if grad is not None and grad.ndim == 4:
+                grad.data = grad.data.contiguous(memory_format=torch.channels_last)
 
-        for tensor in module.buffers():
-            if tensor.ndim == 4:
-                tensor.data = tensor.data.contiguous(memory_format=torch.channels_last)
+        for buffer in module.buffers():
+            if buffer.ndim == 4:
+                buffer.data = buffer.data.contiguous(memory_format=torch.channels_last)
 
 
 def module_device(model: nn.Module) -> torch.device:
@@ -87,4 +89,4 @@ def compile_model_for_edm(model: nn.Module, config: TorchCompileConfig) -> tuple
             raise
         return skip(f"failed to initialize torch.compile: {exc}")
 
-    return compiled, True, None
+    return cast(nn.Module, compiled), True, None

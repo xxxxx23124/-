@@ -18,6 +18,9 @@ class TorchCompileConfig:
     fallback_to_eager: bool = True
     warn_on_skip: bool = True
 
+    def __post_init__(self) -> None:
+        self.validate()
+
     def validate(self) -> None:
         if not isinstance(self.enabled, bool):
             raise TypeError("torch_compile.enabled must be a bool.")
@@ -61,6 +64,9 @@ class EDMConfig:
     non_blocking_to_device: bool = True
     torch_compile: TorchCompileConfig | Mapping[str, Any] | None = field(default_factory=TorchCompileConfig)
 
+    def __post_init__(self) -> None:
+        self.validate()
+
     def validate(self) -> None:
         if isinstance(self.torch_compile, Mapping):
             self.torch_compile = TorchCompileConfig(**self.torch_compile)
@@ -82,6 +88,14 @@ class EDMConfig:
             raise ValueError("rho must be positive.")
         if self.num_steps < 1:
             raise ValueError("num_steps must be at least 1.")
+        if self.s_churn < 0:
+            raise ValueError("s_churn must be non-negative.")
+        if self.s_min < 0 or self.s_max < 0:
+            raise ValueError("s_min and s_max must be non-negative.")
+        if self.s_min > self.s_max:
+            raise ValueError("s_min must be less than or equal to s_max.")
+        if self.s_noise < 0:
+            raise ValueError("s_noise must be non-negative.")
         if self.gradient_accumulation_steps < 1:
             raise ValueError("gradient_accumulation_steps must be at least 1.")
         if self.max_grad_norm is not None and self.max_grad_norm <= 0:

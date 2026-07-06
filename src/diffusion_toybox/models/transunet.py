@@ -136,11 +136,11 @@ class SigmaAgnosticConv2d(nn.Module):
         )
 
     @property
-    def weight(self) -> torch.nn.Parameter:
+    def weight(self) -> torch.Tensor:
         return self.conv.weight
 
     @property
-    def bias(self) -> torch.nn.Parameter | None:
+    def bias(self) -> torch.Tensor | None:
         return self.conv.bias
 
     def forward(self, x: torch.Tensor, sigma_emb: torch.Tensor | None = None) -> torch.Tensor:
@@ -270,6 +270,8 @@ class Factory:
 
 
 class RoPE2D(nn.Module):
+    inv_freq: torch.Tensor
+
     def __init__(
             self,
             dim: int = 64,
@@ -279,7 +281,8 @@ class RoPE2D(nn.Module):
     ):
         super().__init__()
 
-        assert dim % 4 == 0, f"dim must be 4*n, got 4*{dim // 4}+{dim % 4}"
+        if dim % 4 != 0:
+            raise ValueError(f"dim must be 4*n, got 4*{dim // 4}+{dim % 4}")
 
         self.dim = dim
         self.height = height
@@ -351,6 +354,8 @@ class RoPE2D(nn.Module):
 
 
 class GaussianFourierProjection(nn.Module):
+    W: torch.Tensor
+
     def __init__(self, embed_dim, scale=16.0):
         super().__init__()
         W = torch.randn(embed_dim // 2) * scale
@@ -518,6 +523,10 @@ class CondConvRouter(nn.Module):
 
 
 class SigmaCondConv2d(nn.Module):
+    weight: torch.nn.Parameter
+    bias: torch.nn.Parameter | None
+    ortho_offdiag_mask: torch.Tensor
+
     def __init__(self,
                  in_channels: int,
                  out_channels: int,
@@ -532,8 +541,14 @@ class SigmaCondConv2d(nn.Module):
                  collect_router_auxiliary_loss: bool = True, ):
         super().__init__()
 
-        assert in_channels % groups == 0, "in_channels must be divisible by groups."
-        assert out_channels % groups == 0, "out_channels must be divisible by groups."
+        if groups <= 0:
+            raise ValueError("groups must be positive.")
+        if in_channels % groups != 0:
+            raise ValueError("in_channels must be divisible by groups.")
+        if out_channels % groups != 0:
+            raise ValueError("out_channels must be divisible by groups.")
+        if num_experts <= 0:
+            raise ValueError("num_experts must be positive.")
 
         self.in_channels = in_channels
         self.out_channels = out_channels
@@ -630,6 +645,8 @@ class SigmaCondConv2d(nn.Module):
             expert_out = expert_out * routing_weights[:, expert_idx].view(-1, 1, 1, 1)
             out = expert_out if out is None else out + expert_out
 
+        if out is None:
+            raise RuntimeError("SigmaCondConv2d requires at least one expert.")
         return out
 
 
@@ -787,7 +804,10 @@ class DualPathBlock(nn.Module):
                  factory: Factory,
                  dual_path_expansion_ratio: int = 4, ):
         super().__init__()
-        assert res_channels % groups == 0, f"res_channels:{res_channels} must be divisible by groups:{groups}."
+        if groups <= 0:
+            raise ValueError("groups must be positive.")
+        if res_channels % groups != 0:
+            raise ValueError(f"res_channels:{res_channels} must be divisible by groups:{groups}.")
         self.res_channels = res_channels
         self.conv1 = factory.get_conv(in_channels=in_channels,
                                       out_channels=res_channels,
@@ -872,7 +892,8 @@ class DualPathStage(nn.Module):
         super().__init__()
 
         initial_dense = in_channels - res_channels
-        assert initial_dense >= 0, "res_channels cannot be greater than in_channels."
+        if initial_dense < 0:
+            raise ValueError("res_channels cannot be greater than in_channels.")
         self.gradient_checkpointing = bool(gradient_checkpointing)
 
         current_channels = in_channels
@@ -971,7 +992,8 @@ class PixelShuffleUpsampleLayer(nn.Module):
     def _icnr_init(self, tensor, scale=2):
         out_c, in_c, k, k = tensor.shape
 
-        assert out_c % (scale ** 2) == 0, f"out_c % (scale ** 2) should be 0, now is {out_c % (scale ** 2)}"
+        if out_c % (scale ** 2) != 0:
+            raise ValueError(f"out_c % (scale ** 2) should be 0, now is {out_c % (scale ** 2)}")
 
         new_out_c = out_c // (scale ** 2)
         kernel = torch.randn(new_out_c, in_c, k, k) * 0.1
@@ -1284,7 +1306,8 @@ class Stem(nn.Module):
                  factory: Factory, ):
         super().__init__()
 
-        assert in_channels == 3, "in_channels should be 3."
+        if in_channels != 3:
+            raise ValueError("in_channels should be 3.")
 
         self.conv = factory.get_conv(
             in_channels=in_channels,
@@ -1307,7 +1330,8 @@ class SigmaToRGB(nn.Module):
                  out_channels: int,
                  factory: Factory, ):
         super().__init__()
-        assert out_channels == 3, "out_channels should be 3."
+        if out_channels != 3:
+            raise ValueError("out_channels should be 3.")
         self.conv = factory.get_conv(
             in_channels=in_channels,
             out_channels=out_channels,
