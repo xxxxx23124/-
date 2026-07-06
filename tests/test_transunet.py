@@ -6,6 +6,7 @@ import torch
 
 from src.diffusion_toybox.models.transunet import (
     DiffusionTransUNet,
+    Factory,
     RoPE2D,
     SigmaCondConv2d,
     TransUNetConfig,
@@ -49,6 +50,11 @@ def tiny_transunet_config(*, collect_router_auxiliary_loss: bool = False) -> Tra
 
 
 class TransUNetTests(unittest.TestCase):
+    def test_factory_default_activation_is_silu(self) -> None:
+        factory = Factory(sigma_emb_dim=16)
+
+        self.assertIsInstance(factory.get_act(), torch.nn.SiLU)
+
     def test_tiny_model_forward_shape_and_biases_disabled(self) -> None:
         model = DiffusionTransUNet(config=tiny_transunet_config())
         model.eval()

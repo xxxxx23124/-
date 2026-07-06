@@ -1,4 +1,5 @@
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
@@ -26,6 +27,10 @@ def _optional_tuple_default(name: str) -> tuple | None:
 def _default_rope_size() -> int:
     image_size = _DATA_DEFAULTS["image_size"]
     return image_size if isinstance(image_size, int) else int(image_size[0])
+
+
+def _make_activation() -> nn.Module:
+    return nn.SiLU()
 
 
 @dataclass
@@ -228,7 +233,8 @@ class Factory:
             bias=bias,
             num_experts=self.convolution_kernel_group,
             router_temperature=self.router_temperature,
-            collect_router_auxiliary_loss=self.collect_router_auxiliary_loss
+            collect_router_auxiliary_loss=self.collect_router_auxiliary_loss,
+            activation_factory=self.get_act
         )
 
     def get_sigma_embedding(self, hidden_dim=512, num_layers=5, fourier_scale=16.0):
@@ -236,11 +242,12 @@ class Factory:
             sigma_emb_dim=self.sigma_emb_dim,
             hidden_dim=hidden_dim,
             num_layers=num_layers,
-            fourier_scale=fourier_scale
+            fourier_scale=fourier_scale,
+            activation_factory=self.get_act
         )
 
     def get_act(self):
-        return nn.SiLU()
+        return _make_activation()
 
     def get_rms(self, channels):
         return RMSNorm(channels=channels)
@@ -265,7 +272,8 @@ class Factory:
         return SigmaFiLMSwiGLU(
             channels=channels,
             inner_channels=inner_channels,
-            sigma_emb_dim=self.sigma_emb_dim
+            sigma_emb_dim=self.sigma_emb_dim,
+            activation_factory=self.get_act
         )
 
 
@@ -367,14 +375,14 @@ class GaussianFourierProjection(nn.Module):
 
 
 class ResMLPBlock(nn.Module):
-    def __init__(self, dim):
+    def __init__(self, dim, activation_factory: Callable[[], nn.Module] = _make_activation):
         super().__init__()
         self.net = nn.Sequential(
             nn.Linear(dim, dim, bias=False),
-            nn.SiLU(),
+            activation_factory(),
             nn.Linear(dim, dim, bias=False),
         )
-        self.act = nn.SiLU()
+        self.act = activation_factory()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.act(x + self.net(x))
@@ -385,15 +393,16 @@ class SigmaEmbedding(nn.Module):
                  sigma_emb_dim=256,
                  hidden_dim=512,
                  num_layers=6,
-                 fourier_scale=16.0):
+                 fourier_scale=16.0,
+                 activation_factory: Callable[[], nn.Module] = _make_activation):
         super().__init__()
         self.fourier = GaussianFourierProjection(hidden_dim, scale=fourier_scale)
         self.input_proj = nn.Sequential(
             nn.Linear(hidden_dim, hidden_dim, bias=False),
-            nn.SiLU()
+            activation_factory()
         )
         self.mapping = nn.ModuleList([
-            ResMLPBlock(hidden_dim) for _ in range(num_layers)
+            ResMLPBlock(hidden_dim, activation_factory=activation_factory) for _ in range(num_layers)
         ])
         self.out_proj = nn.Linear(hidden_dim, sigma_emb_dim, bias=False)
 
@@ -415,15 +424,16 @@ class SigmaEmbedding(nn.Module):
 class Modulator(nn.Module):
     def __init__(self,
                  in_channels,
-                 out_channels):
+                 out_channels,
+                 activation_factory: Callable[[], nn.Module] = _make_activation):
         super().__init__()
         hidden_dim = max(64, in_channels // 4)
         self.net = nn.Sequential(
             nn.Linear(in_channels, hidden_dim, bias=False),
-            nn.SiLU(),
+            activation_factory(),
             nn.Linear(hidden_dim, in_channels, bias=False),
         )
-        self.act = nn.SiLU()
+        self.act = activation_factory()
         self.to_out = nn.Linear(in_channels, out_channels, bias=False)
 
         self._init_weights()
@@ -437,7 +447,13 @@ class Modulator(nn.Module):
 
 
 class TinyContentEncoder(nn.Module):
-    def __init__(self, in_channels, out_channels=None, eps=1e-6):
+    def __init__(
+            self,
+            in_channels,
+            out_channels=None,
+            eps=1e-6,
+            activation_factory: Callable[[], nn.Module] = _make_activation
+    ):
         super().__init__()
         out_channels = out_channels if out_channels is not None else min(64, max(16, in_channels // 4))
         self.feat_channels = out_channels
@@ -445,9 +461,9 @@ class TinyContentEncoder(nn.Module):
         self.eps = eps
         self.net = nn.Sequential(
             nn.Conv2d(in_channels, out_channels, kernel_size=1, bias=False),
-            nn.SiLU(),
+            activation_factory(),
             nn.Conv2d(out_channels, out_channels, kernel_size=3, padding=1, groups=out_channels, bias=False),
-            nn.SiLU(),
+            activation_factory(),
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -463,18 +479,19 @@ class ContentAwareModulator(nn.Module):
                  sigma_emb_dim,
                  out_channels,
                  hidden_dim=None,
-                 eps=1e-6):
+                 eps=1e-6,
+                 activation_factory: Callable[[], nn.Module] = _make_activation):
         super().__init__()
         self.hidden_dim = hidden_dim if hidden_dim is not None else max(64, in_channels // 4)
         self.eps = eps
-        self.content_encoder = TinyContentEncoder(in_channels)
+        self.content_encoder = TinyContentEncoder(in_channels, activation_factory=activation_factory)
         content_dim = in_channels * 2 + self.content_encoder.out_channels
         self.to_q = nn.Linear(sigma_emb_dim, self.hidden_dim, bias=False)
         self.to_k = nn.Linear(content_dim, self.hidden_dim, bias=False)
         self.to_v = nn.Linear(content_dim, self.hidden_dim, bias=False)
         self.mixer = nn.Sequential(
             nn.Linear(self.hidden_dim, self.hidden_dim, bias=False),
-            nn.SiLU(),
+            activation_factory(),
             nn.Linear(self.hidden_dim, self.hidden_dim, bias=False)
         )
         self.to_out = nn.Linear(self.hidden_dim, out_channels, bias=False)
@@ -508,14 +525,16 @@ class CondConvRouter(nn.Module):
                  channels,
                  sigma_emb_dim,
                  num_experts=4,
-                 hidden_dim=64):
+                 hidden_dim=64,
+                 activation_factory: Callable[[], nn.Module] = _make_activation):
         super().__init__()
         self.hidden_dim = hidden_dim
         self.modulator = ContentAwareModulator(
             in_channels=channels,
             sigma_emb_dim=sigma_emb_dim,
             out_channels=num_experts,
-            hidden_dim=hidden_dim
+            hidden_dim=hidden_dim,
+            activation_factory=activation_factory
         )
 
     def forward(self, x: torch.Tensor, sigma_emb: torch.Tensor) -> torch.Tensor:
@@ -538,7 +557,8 @@ class SigmaCondConv2d(nn.Module):
                  bias: bool = False,
                  num_experts: int = 4,
                  router_temperature: float = 1.0,
-                 collect_router_auxiliary_loss: bool = True, ):
+                 collect_router_auxiliary_loss: bool = True,
+                 activation_factory: Callable[[], nn.Module] = _make_activation):
         super().__init__()
 
         if groups <= 0:
@@ -570,7 +590,12 @@ class SigmaCondConv2d(nn.Module):
 
         self.register_parameter('bias', None)
 
-        self.router = CondConvRouter(in_channels, sigma_emb_dim, num_experts)
+        self.router = CondConvRouter(
+            in_channels,
+            sigma_emb_dim,
+            num_experts,
+            activation_factory=activation_factory
+        )
         ortho_mask = torch.ones(num_experts, num_experts) - torch.eye(num_experts)
         self.register_buffer("ortho_offdiag_mask", ortho_mask)
         self._last_routing_weights: torch.Tensor | None = None
@@ -776,14 +801,15 @@ class SigmaFiLMSwiGLU(nn.Module):
     def __init__(self,
                  channels: int,
                  inner_channels: int,
-                 sigma_emb_dim: int):
+                 sigma_emb_dim: int,
+                 activation_factory: Callable[[], nn.Module] = _make_activation):
         super().__init__()
         self.w_gate = nn.Linear(channels, inner_channels, bias=False)
         self.w_val = nn.Linear(channels, inner_channels, bias=False)
-        self.sigma_mod = Modulator(sigma_emb_dim, 2 * inner_channels)
+        self.sigma_mod = Modulator(sigma_emb_dim, 2 * inner_channels, activation_factory=activation_factory)
         self.w_out = nn.Linear(inner_channels, channels, bias=False)
 
-        self.act = nn.SiLU()
+        self.act = activation_factory()
 
     def forward(self, x: torch.Tensor, sigma_emb: torch.Tensor) -> torch.Tensor:
         c_gate = self.w_gate(x)
@@ -829,7 +855,7 @@ class DualPathBlock(nn.Module):
                                          kernel_size=1,
                                          bias=False,
                                          role="dual_path_expand")
-        self.sigma_scale = Modulator(factory.sigma_emb_dim, mid_channels)
+        self.sigma_scale = Modulator(factory.sigma_emb_dim, mid_channels, activation_factory=factory.get_act)
 
         self.act = factory.get_act()
 
@@ -1042,7 +1068,7 @@ class TransformerBlock(nn.Module):
 
         self.attn = factory.get_selfattn(channels=channels, num_heads=num_heads)
         self.attn_scale = nn.Parameter(1e-2 * torch.ones(channels), requires_grad=True)
-        self.attn_sigma_scale = Modulator(factory.sigma_emb_dim, channels)
+        self.attn_sigma_scale = Modulator(factory.sigma_emb_dim, channels, activation_factory=factory.get_act)
 
         self.rms2 = factory.get_rms(channels=channels)
 
@@ -1173,7 +1199,8 @@ class CrossFusionBlock(nn.Module):
             in_channels=channels,
             sigma_emb_dim=factory.sigma_emb_dim,
             out_channels=channels,
-            hidden_dim=max(64, channels // 4)
+            hidden_dim=max(64, channels // 4),
+            activation_factory=factory.get_act
         )
         self.layer_scale = nn.Parameter(1e-2 * torch.ones(channels), requires_grad=True)
         self.query_mix = nn.Parameter(torch.zeros(channels), requires_grad=True)
