@@ -239,6 +239,21 @@ class OutputsConfig(ConfigBase):
     sample_batch_size: int = Field(16, ge=1)
     sample_nrow: int = Field(4, ge=1)
     sample_use_ema: bool = True
+    loss_spike_threshold: float | None = Field(
+        2.0,
+        description="Emit a loss_spike event when a micro-batch loss is at least this value; null disables loss checks.",
+    )
+    grad_norm_spike_threshold: float | None = Field(
+        1000.0,
+        description="Emit a loss_spike event when optimizer-step grad norm is at least this value; null disables grad checks.",
+    )
+
+    @field_validator("loss_spike_threshold", "grad_norm_spike_threshold")
+    @classmethod
+    def _validate_spike_threshold(cls, value: float | None) -> float | None:
+        if value is not None and value <= 0:
+            raise ValueError("spike thresholds must be positive when set.")
+        return value
 
 
 def _default_paths_config() -> PathsConfig:

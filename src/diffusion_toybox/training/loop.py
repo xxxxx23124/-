@@ -233,6 +233,53 @@ def safe_command_id(value: Any) -> str:
     return (safe or "manual")[:32]
 
 
+def numeric_log_value(logs: Mapping[str, Any], key: str) -> float | None:
+    value = logs.get(key)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
+def loss_spike_payload(logs: Mapping[str, Any], config: TrainConfig) -> dict[str, Any] | None:
+    triggers: dict[str, dict[str, float]] = {}
+    loss_value = numeric_log_value(logs, "loss")
+    grad_norm_value = numeric_log_value(logs, "grad_norm")
+
+    loss_threshold = config.outputs.loss_spike_threshold
+    if loss_threshold is not None and loss_value is not None and loss_value >= loss_threshold:
+        triggers["loss"] = {"value": loss_value, "threshold": float(loss_threshold)}
+
+    grad_norm_threshold = config.outputs.grad_norm_spike_threshold
+    if grad_norm_threshold is not None and grad_norm_value is not None and grad_norm_value >= grad_norm_threshold:
+        triggers["grad_norm"] = {"value": grad_norm_value, "threshold": float(grad_norm_threshold)}
+
+    if not triggers:
+        return None
+
+    payload: dict[str, Any] = {
+        "batch_loss_is_outlier": True,
+        "triggers": sorted(triggers),
+        "trigger_values": triggers,
+    }
+    for key in (
+        "loss",
+        "denoising_loss",
+        "grad_norm",
+        "sigma_min",
+        "sigma_mean",
+        "sigma_max",
+        "global_step",
+        "micro_step",
+        "batch_global_step",
+        "batch_micro_step",
+        "accumulated_steps",
+        "optimizer_stepped",
+    ):
+        if key in logs:
+            payload[key] = logs[key]
+    return payload
+
+
 @torch.no_grad()
 def sample_and_save(
     trainer: EDMTrainer,
@@ -456,6 +503,15 @@ class TrainingEngine:
                     logs["data_time_s"] = data_time_s
                     logs["train_time_s"] = train_time_s
                     logs["images_per_s"] = self.config.data.batch_size / max(train_time_s, 1.0e-12)
+                spike_payload = loss_spike_payload(logs, self.config)
+                if spike_payload is not None:
+                    logs["batch_loss_is_outlier"] = True
+                    event_step = numeric_log_value(logs, "global_step")
+                    self.events.emit(
+                        "loss_spike",
+                        spike_payload,
+                        step=None if event_step is None else int(event_step),
+                    )
                 metrics.update(logs)
 
                 if not logs.get("optimizer_stepped", False):

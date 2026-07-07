@@ -29,6 +29,8 @@ class ConfigTests(unittest.TestCase):
         self.assertIs(payload["runtime"]["compile_fallback_to_eager"], False)
         self.assertEqual(payload["outputs"]["checkpoint_every"], 1000)
         self.assertEqual(payload["outputs"]["checkpoint_keep_last"], 3)
+        self.assertEqual(payload["outputs"]["loss_spike_threshold"], 2.0)
+        self.assertEqual(payload["outputs"]["grad_norm_spike_threshold"], 1000.0)
         self.assertNotIn("sample_every", payload["outputs"])
         self.assertNotIn("save_every", payload["outputs"])
 
@@ -40,6 +42,19 @@ class ConfigTests(unittest.TestCase):
     def test_explicit_false_overrides_yaml_default(self) -> None:
         config = TrainConfig.from_mapping({"edm": {"use_router_auxiliary_loss": False}})
         self.assertIs(config.edm.use_router_auxiliary_loss, False)
+
+    def test_spike_thresholds_can_be_disabled(self) -> None:
+        config = TrainConfig.from_mapping(
+            {
+                "outputs": {
+                    "loss_spike_threshold": None,
+                    "grad_norm_spike_threshold": None,
+                }
+            }
+        )
+
+        self.assertIsNone(config.outputs.loss_spike_threshold)
+        self.assertIsNone(config.outputs.grad_norm_spike_threshold)
 
     def test_rejects_resume_and_init_from_together(self) -> None:
         payload = default_train_config().as_plain_dict()
@@ -80,6 +95,8 @@ class ConfigTests(unittest.TestCase):
         output_keys = [field["key"] for field in outputs_group["fields"]]
         self.assertIn("checkpoint_every", output_keys)
         self.assertIn("checkpoint_keep_last", output_keys)
+        self.assertIn("loss_spike_threshold", output_keys)
+        self.assertIn("grad_norm_spike_threshold", output_keys)
         self.assertNotIn("sample_every", output_keys)
         self.assertNotIn("save_every", output_keys)
 

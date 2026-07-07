@@ -106,6 +106,8 @@ class EDMTrainer:
         generator: torch.Generator | None = None,
     ) -> dict[str, float | int | bool | None]:
         self.model.train()
+        batch_global_step = self.global_step
+        batch_micro_step = self.micro_step + 1
         images = self.prepare_images(batch)
 
         loss, logs = edm_loss(self.forward_denoiser, images, self.config, generator=generator)
@@ -125,6 +127,9 @@ class EDMTrainer:
         out: dict[str, float | int | bool | None] = {
             "loss": float(total_loss.detach().cpu()),
             "denoising_loss": float(logs["denoising_loss"].cpu()),
+            "batch_loss_is_outlier": False,
+            "batch_global_step": batch_global_step,
+            "batch_micro_step": batch_micro_step,
             "optimizer_stepped": stepped,
             "global_step": self.global_step,
             "micro_step": self.micro_step,

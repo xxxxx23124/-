@@ -10,13 +10,14 @@ from torch.utils.data import DataLoader, TensorDataset
 from src.diffusion_toybox.config import TrainConfig, default_train_config
 from src.diffusion_toybox.diffusion.config import EDMConfig, TorchCompileConfig
 from src.diffusion_toybox.diffusion.trainer import EDMTrainer
-from src.diffusion_toybox.training.events import JsonlEventSink
+from src.diffusion_toybox.training.events import JsonlEventSink, RunningAverages
 from src.diffusion_toybox.training.factory import create_scheduler
 from src.diffusion_toybox.training.loop import (
     TrainingComponents,
     TrainingEngine,
     TrainingWorkspace,
     append_jsonl,
+    loss_spike_payload,
 )
 
 
@@ -87,6 +88,21 @@ def tiny_components(config: TrainConfig) -> tuple[TrainingComponents, EDMTrainer
 
 
 class TrainingLoopTests(unittest.TestCase):
+    def test_running_averages_emit_mean_min_and_max(self) -> None:
+        metrics = RunningAverages()
+        metrics.update({"loss": 3.0, "grad_norm": 7.0, "global_step": 10})
+        metrics.update({"loss": 1.0, "grad_norm": 5.0, "global_step": 11})
+
+        record = metrics.as_dict()
+
+        self.assertEqual(record["mean_loss"], 2.0)
+        self.assertEqual(record["min_loss"], 1.0)
+        self.assertEqual(record["max_loss"], 3.0)
+        self.assertEqual(record["mean_grad_norm"], 6.0)
+        self.assertEqual(record["min_grad_norm"], 5.0)
+        self.assertEqual(record["max_grad_norm"], 7.0)
+        self.assertNotIn("mean_global_step", record)
+
     def test_engine_runs_tiny_training_steps(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             config = tiny_config(Path(tmp) / "run")
@@ -134,6 +150,108 @@ class TrainingLoopTests(unittest.TestCase):
             self.assertFalse(any(workspace.checkpoints_dir.glob("checkpoint_step_*.pt")))
             self.assertTrue((workspace.checkpoints_dir / "latest.pt").exists())
             self.assertTrue(any(workspace.checkpoints_dir.glob("final_step_*.pt")))
+
+    def test_engine_emits_loss_spike_and_window_extrema(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = tiny_config(Path(tmp) / "run")
+            payload = config.as_plain_dict()
+            payload["data"]["total_steps"] = 2
+            payload["outputs"]["log_every"] = 2
+            payload["outputs"]["loss_spike_threshold"] = 1.0
+            payload["outputs"]["grad_norm_spike_threshold"] = 1000.0
+            config = TrainConfig.from_mapping(payload)
+            workspace = TrainingWorkspace.from_config(config)
+            workspace.prepare(config)
+            components, trainer = tiny_components(config)
+            events = JsonlEventSink(workspace.events_path, echo=False)
+
+            fake_logs = [
+                {
+                    "loss": 5.0,
+                    "denoising_loss": 5.0,
+                    "batch_loss_is_outlier": False,
+                    "batch_global_step": 0,
+                    "batch_micro_step": 1,
+                    "optimizer_stepped": True,
+                    "global_step": 1,
+                    "micro_step": 1,
+                    "accumulated_steps": 0,
+                    "grad_norm": 2000.0,
+                    "torch_compile_enabled": False,
+                    "sigma_mean": 0.5,
+                    "sigma_min": 0.002,
+                    "sigma_max": 1.0,
+                },
+                {
+                    "loss": 0.25,
+                    "denoising_loss": 0.25,
+                    "batch_loss_is_outlier": False,
+                    "batch_global_step": 1,
+                    "batch_micro_step": 2,
+                    "optimizer_stepped": True,
+                    "global_step": 2,
+                    "micro_step": 2,
+                    "accumulated_steps": 0,
+                    "grad_norm": 2.0,
+                    "torch_compile_enabled": False,
+                    "sigma_mean": 0.25,
+                    "sigma_min": 0.01,
+                    "sigma_max": 0.75,
+                },
+            ]
+
+            def fake_train_batch(_batch, *, generator=None):
+                logs = fake_logs.pop(0)
+                trainer.global_step = int(logs["global_step"])
+                trainer.micro_step = int(logs["micro_step"])
+                components.optimizer.step()
+                components.optimizer.zero_grad(set_to_none=True)
+                return logs
+
+            with patch.object(trainer, "train_batch", side_effect=fake_train_batch):
+                TrainingEngine(config, workspace, components, events).run()
+
+            metric_records = [
+                json.loads(line)
+                for line in workspace.metrics_path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(metric_records[-1]["step"], 2)
+            self.assertEqual(metric_records[-1]["min_loss"], 0.25)
+            self.assertEqual(metric_records[-1]["max_loss"], 5.0)
+            self.assertEqual(metric_records[-1]["max_grad_norm"], 2000.0)
+            self.assertEqual(metric_records[-1]["min_sigma_min"], 0.002)
+            self.assertEqual(metric_records[-1]["max_sigma_max"], 1.0)
+
+            events_data = [
+                json.loads(line)
+                for line in workspace.events_path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            spikes = [event for event in events_data if event["type"] == "loss_spike"]
+            self.assertEqual(len(spikes), 1)
+            self.assertEqual(spikes[0]["step"], 1)
+            self.assertEqual(spikes[0]["payload"]["triggers"], ["grad_norm", "loss"])
+            self.assertEqual(spikes[0]["payload"]["batch_micro_step"], 1)
+
+    def test_disabled_spike_thresholds_do_not_emit_payload(self) -> None:
+        config = TrainConfig.from_mapping(
+            {
+                "outputs": {
+                    "loss_spike_threshold": None,
+                    "grad_norm_spike_threshold": None,
+                }
+            }
+        )
+        logs = {
+            "loss": 100.0,
+            "grad_norm": 100000.0,
+            "sigma_min": 0.002,
+            "sigma_mean": 0.5,
+            "sigma_max": 1.0,
+        }
+
+        self.assertIsNone(loss_spike_payload(logs, config))
 
     def test_gradient_accumulation_counts_micro_batches(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
