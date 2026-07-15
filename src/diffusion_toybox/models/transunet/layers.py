@@ -6,44 +6,13 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from src.diffusion_toybox.models.transunet.config import (
-    _EDM_DEFAULTS,
     _MODEL_DEFAULTS,
     _default_rope_size,
-    _tuple_default,
 )
 
 
 def _make_activation() -> nn.Module:
     return nn.SiLU()
-
-
-_SIGMA_COND_CONV_ROLE_ALL = "all"
-_VALID_SIGMA_COND_CONV_ROLES = frozenset({
-    _SIGMA_COND_CONV_ROLE_ALL,
-    "stem",
-    "dual_path_input",
-    "dual_path_spatial",
-    "dual_path_expand",
-    "dual_path_residual",
-    "dual_path_dense",
-    "downsample",
-    "upsample",
-    "fusion",
-    "bottleneck_proj",
-    "final",
-})
-
-
-def _normalize_sigma_cond_conv_roles(roles) -> tuple[str, ...]:
-    if isinstance(roles, str):
-        raise ValueError("sigma_cond_conv_roles must be an iterable of role names, not a single string.")
-
-    normalized = tuple(roles)
-    invalid_roles = [role for role in normalized if role not in _VALID_SIGMA_COND_CONV_ROLES]
-    if invalid_roles:
-        valid_roles = ", ".join(sorted(_VALID_SIGMA_COND_CONV_ROLES))
-        raise ValueError(f"sigma_cond_conv_roles contains invalid roles {invalid_roles}; valid roles: {valid_roles}.")
-    return normalized
 
 
 def _mp_residual_add(residual: torch.Tensor, update: torch.Tensor, gate: torch.Tensor, enabled: bool) -> torch.Tensor:
@@ -90,23 +59,20 @@ class SigmaAgnosticConv2d(nn.Module):
 class Factory:
     def __init__(self,
                  sigma_emb_dim,
-                 convolution_kernel_group=_MODEL_DEFAULTS["num_experts"],
+                 spatial_num_experts=_MODEL_DEFAULTS["spatial_num_experts"],
+                 expert_router_hidden_dim=_MODEL_DEFAULTS["expert_router_hidden_dim"],
                  attn_head_dim=_MODEL_DEFAULTS["attn_head_dim"],
                  rope_height=_default_rope_size(),
                  rope_width=_default_rope_size(),
                  rope_base=_MODEL_DEFAULTS["rope_base"],
                  router_temperature=_MODEL_DEFAULTS["router_temperature"],
-                 collect_router_auxiliary_loss=_EDM_DEFAULTS["use_router_auxiliary_loss"],
-                 sigma_cond_conv_roles=_tuple_default("sigma_cond_conv_roles"),
                  use_qk_norm=_MODEL_DEFAULTS["use_qk_norm"],
                  mp_residual=_MODEL_DEFAULTS["mp_residual"],):
         self.sigma_emb_dim = sigma_emb_dim
-        self.convolution_kernel_group = convolution_kernel_group
+        self.spatial_num_experts = spatial_num_experts
+        self.expert_router_hidden_dim = expert_router_hidden_dim
         self.attn_head_dim = attn_head_dim
         self.router_temperature = router_temperature
-        self.collect_router_auxiliary_loss = collect_router_auxiliary_loss
-        self.sigma_cond_conv_roles = _normalize_sigma_cond_conv_roles(sigma_cond_conv_roles)
-        self.sigma_cond_conv_role_set = set(self.sigma_cond_conv_roles)
         self.use_qk_norm = bool(use_qk_norm)
         self.mp_residual = bool(mp_residual)
         self.rope = RoPE2D(
@@ -114,14 +80,6 @@ class Factory:
             height=rope_height,
             width=rope_width,
             base=rope_base
-        )
-
-    def uses_sigma_cond_conv(self, role: str | None) -> bool:
-        if role is not None and role not in _VALID_SIGMA_COND_CONV_ROLES:
-            raise ValueError(f"Unknown sigma-conditioned convolution role: {role!r}.")
-        return (
-            _SIGMA_COND_CONV_ROLE_ALL in self.sigma_cond_conv_role_set
-            or role in self.sigma_cond_conv_role_set
         )
 
     def get_conv(self,
@@ -134,17 +92,6 @@ class Factory:
                  bias=False,
                  role: str | None = None):
         bias = False
-        if self.uses_sigma_cond_conv(role):
-            return self.get_condconv(
-                in_channels=in_channels,
-                out_channels=out_channels,
-                kernel_size=kernel_size,
-                stride=stride,
-                padding=padding,
-                groups=groups,
-                bias=bias
-            )
-
         return SigmaAgnosticConv2d(
             in_channels=in_channels,
             out_channels=out_channels,
@@ -155,20 +102,15 @@ class Factory:
             bias=bias
         )
 
-    def get_condconv(self, in_channels, out_channels, kernel_size, stride=1, padding=0, groups=1, bias=False):
-        bias = False
-        return SigmaCondConv2d(
-            in_channels=in_channels,
-            out_channels=out_channels,
+    def get_spatial_expert_conv(self, channels, kernel_size=7, padding=3):
+        return SparseDepthwiseExpertConv2d(
+            channels=channels,
             sigma_emb_dim=self.sigma_emb_dim,
             kernel_size=kernel_size,
-            stride=stride,
             padding=padding,
-            groups=groups,
-            bias=bias,
-            num_experts=self.convolution_kernel_group,
+            num_experts=self.spatial_num_experts,
+            router_hidden_dim=self.expert_router_hidden_dim,
             router_temperature=self.router_temperature,
-            collect_router_auxiliary_loss=self.collect_router_auxiliary_loss,
             activation_factory=self.get_act
         )
 
@@ -455,101 +397,80 @@ class ContentAwareModulator(nn.Module):
         return self.to_out(x_mixed)
 
 
-class CondConvRouter(nn.Module):
+class SigmaExpertRouter(nn.Module):
     def __init__(self,
-                 channels,
                  sigma_emb_dim,
                  num_experts=4,
                  hidden_dim=64,
                  activation_factory: Callable[[], nn.Module] = _make_activation):
         super().__init__()
-        self.hidden_dim = hidden_dim
-        self.modulator = ContentAwareModulator(
-            in_channels=channels,
-            sigma_emb_dim=sigma_emb_dim,
-            out_channels=num_experts,
-            hidden_dim=hidden_dim,
-            activation_factory=activation_factory
-        )
+        self.in_proj = nn.Linear(sigma_emb_dim, hidden_dim, bias=False)
+        self.act = activation_factory()
+        self.out_proj = nn.Linear(hidden_dim, num_experts, bias=False)
+        nn.init.zeros_(self.out_proj.weight)
 
-    def forward(self, x: torch.Tensor, sigma_emb: torch.Tensor) -> torch.Tensor:
-        return self.modulator(x, sigma_emb)
+    def forward(self, sigma_emb: torch.Tensor) -> torch.Tensor:
+        return self.out_proj(self.act(self.in_proj(sigma_emb)))
 
 
-class SigmaCondConv2d(nn.Module):
+class SparseDepthwiseExpertConv2d(nn.Module):
     weight: torch.nn.Parameter
-    bias: torch.nn.Parameter | None
     ortho_offdiag_mask: torch.Tensor
 
     def __init__(self,
-                 in_channels: int,
-                 out_channels: int,
+                 channels: int,
                  sigma_emb_dim: int,
                  kernel_size: int,
-                 stride: int = 1,
                  padding: int = 0,
-                 groups: int = 1,
-                 bias: bool = False,
                  num_experts: int = 4,
+                 router_hidden_dim: int = 64,
                  router_temperature: float = 1.0,
-                 collect_router_auxiliary_loss: bool = True,
                  activation_factory: Callable[[], nn.Module] = _make_activation):
         super().__init__()
 
-        if groups <= 0:
-            raise ValueError("groups must be positive.")
-        if in_channels % groups != 0:
-            raise ValueError("in_channels must be divisible by groups.")
-        if out_channels % groups != 0:
-            raise ValueError("out_channels must be divisible by groups.")
+        if channels <= 0:
+            raise ValueError("channels must be positive.")
         if num_experts <= 0:
             raise ValueError("num_experts must be positive.")
 
-        self.in_channels = in_channels
-        self.out_channels = out_channels
+        self.channels = channels
         self.sigma_emb_dim = sigma_emb_dim
         self.kernel_size = kernel_size
-        self.stride = stride
         self.padding = padding
-        self.groups = groups
         self.num_experts = num_experts
         self.router_temperature = router_temperature
-        self.collect_router_auxiliary_loss = collect_router_auxiliary_loss
 
         if self.router_temperature <= 0:
             raise ValueError("router_temperature must be positive.")
 
         self.weight = nn.Parameter(
-            torch.randn(num_experts, out_channels, in_channels // groups, self.kernel_size, self.kernel_size)
+            torch.empty(num_experts, channels, 1, self.kernel_size, self.kernel_size)
         )
-
-        self.register_parameter('bias', None)
-
-        self.router = CondConvRouter(
-            in_channels,
+        self.router = SigmaExpertRouter(
             sigma_emb_dim,
             num_experts,
+            hidden_dim=router_hidden_dim,
             activation_factory=activation_factory
         )
         ortho_mask = torch.ones(num_experts, num_experts) - torch.eye(num_experts)
         self.register_buffer("ortho_offdiag_mask", ortho_mask)
-        self._last_routing_weights: torch.Tensor | None = None
+        self._last_soft_probabilities: torch.Tensor | None = None
+        self._last_hard_usage: torch.Tensor | None = None
+        self._last_soft_entropy: torch.Tensor | None = None
 
         self._init_weights()
 
     def _init_weights(self):
-        fan_in = (self.in_channels // self.groups) * (self.kernel_size ** 2)
-
+        fan_in = self.kernel_size ** 2
         std = math.sqrt(2.0 / fan_in)
-
         nn.init.normal_(self.weight, mean=0.0, std=std)
 
     def get_ortho_loss(self):
         w = self.weight
-        n_exp, out_c = w.shape[:2]
+        n_exp, channels = w.shape[:2]
 
-        # 逐输出通道约束专家方向不同，只惩罚专家间的非对角相似度。
-        w_per_channel = w.permute(1, 0, 2, 3, 4).reshape(out_c, n_exp, -1)
+        # Compare the four flattened 7x7 kernels independently for every channel.
+        w_per_channel = w.permute(1, 0, 2, 3, 4).reshape(channels, n_exp, -1)
         w_norm = F.normalize(w_per_channel, p=2, dim=2, eps=1e-6)
         gram = torch.bmm(w_norm, w_norm.transpose(1, 2).contiguous())
         offdiag_mask = self.ortho_offdiag_mask.to(dtype=gram.dtype, device=gram.device)
@@ -558,55 +479,58 @@ class SigmaCondConv2d(nn.Module):
 
         return off_diag.square().sum(dim=(1, 2)).div(offdiag_count).mean()
 
-    def set_router_auxiliary_loss_enabled(self, enabled: bool):
-        self.collect_router_auxiliary_loss = bool(enabled)
-        if not self.collect_router_auxiliary_loss:
-            self._last_routing_weights = None
-
-    def get_router_loss(self, balance_weight=1e-6, entropy_weight=0.0):
-        routing_weights = self._last_routing_weights
-        if routing_weights is None:
+    def get_router_balance_loss(self):
+        probabilities = self._last_soft_probabilities
+        if probabilities is None:
             return None
+        avg_probability = probabilities.mean(dim=0)
+        target = torch.full_like(avg_probability, 1.0 / self.num_experts)
+        return F.mse_loss(avg_probability, target)
 
-        loss = routing_weights.new_zeros(())
-
-        if balance_weight > 0:
-            avg_prob = routing_weights.mean(dim=0)
-            target = torch.full_like(avg_prob, 1.0 / self.num_experts)
-            loss = loss + balance_weight * F.mse_loss(avg_prob, target)
-
-        if entropy_weight > 0:
-            probs = routing_weights.clamp_min(1e-8)
-            entropy = -(probs * probs.log()).sum(dim=1).mean()
-            loss = loss + entropy_weight * (math.log(self.num_experts) - entropy)
-
-        return loss
+    def get_routing_metrics(self) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        return self._last_hard_usage, self._last_soft_entropy
 
     def forward(self, x: torch.Tensor, sigma_emb: torch.Tensor) -> torch.Tensor:
-        routing_logits = self.router(x, sigma_emb)
-        routing_weights = F.softmax(routing_logits / self.router_temperature, dim=1)
-        if self.training and self.collect_router_auxiliary_loss:
-            self._last_routing_weights = routing_weights
-        else:
-            self._last_routing_weights = None
+        if x.shape[1] != self.channels:
+            raise ValueError(f"Expected {self.channels} channels, got {x.shape[1]}.")
 
-        out = None
+        routing_logits = self.router(sigma_emb)
+        soft_probabilities = F.softmax(routing_logits / self.router_temperature, dim=1)
+        if self.training:
+            routing_weights = F.gumbel_softmax(
+                routing_logits,
+                tau=self.router_temperature,
+                hard=True,
+                dim=1,
+            )
+            self._last_soft_probabilities = soft_probabilities
+        else:
+            expert_indices = routing_logits.argmax(dim=1)
+            routing_weights = F.one_hot(expert_indices, num_classes=self.num_experts).to(x.dtype)
+            self._last_soft_probabilities = None
+
+        self._last_hard_usage = routing_weights.detach().to(torch.float32).mean(dim=0)
+        metric_probabilities = soft_probabilities.detach().to(torch.float32).clamp_min(1e-8)
+        self._last_soft_entropy = -(metric_probabilities * metric_probabilities.log()).sum(dim=1).mean()
+
+        out = torch.zeros_like(x)
         for expert_idx in range(self.num_experts):
-            expert_bias = self.bias[expert_idx] if self.bias is not None else None
+            sample_indices = torch.nonzero(routing_weights[:, expert_idx] > 0.5, as_tuple=False).flatten()
+            if sample_indices.numel() == 0:
+                continue
+            expert_input = x.index_select(0, sample_indices)
             expert_out = F.conv2d(
-                x,
+                expert_input,
                 self.weight[expert_idx],
-                expert_bias,
-                stride=self.stride,
+                bias=None,
+                stride=1,
                 padding=self.padding,
                 dilation=1,
-                groups=self.groups
+                groups=self.channels,
             )
-            expert_out = expert_out * routing_weights[:, expert_idx].view(-1, 1, 1, 1)
-            out = expert_out if out is None else out + expert_out
-
-        if out is None:
-            raise RuntimeError("SigmaCondConv2d requires at least one expert.")
+            selected_weights = routing_weights.index_select(0, sample_indices)[:, expert_idx]
+            expert_out = expert_out * selected_weights.to(expert_out.dtype).view(-1, 1, 1, 1)
+            out = out.index_add(0, sample_indices, expert_out)
         return out
 
 

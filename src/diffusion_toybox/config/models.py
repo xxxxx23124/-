@@ -42,8 +42,8 @@ class PathsConfig(ConfigBase):
 class DataConfig(ConfigBase):
     image_size: int | tuple[int, int] = Field(128, description="Training image size. The dataset pipeline expects square images.")
     total_steps: int = Field(200_000, ge=1, description="Number of optimizer steps to run.")
-    batch_size: int = Field(16, ge=1, description="Images per micro-batch.")
-    gradient_accumulation_steps: int = Field(8, ge=1, description="Micro-batches per optimizer step.")
+    batch_size: int = Field(32, ge=1, description="Images per micro-batch.")
+    gradient_accumulation_steps: int = Field(4, ge=1, description="Micro-batches per optimizer step.")
     sample_mode: Literal["single", "mosaic_2x2", "mixed"] = Field(
         "mixed",
         description="Return unconditioned images, conditioned mosaics, or a balanced full-image/mosaic mix.",
@@ -114,8 +114,6 @@ class EDMSettings(ConfigBase):
     noise_conditioning: Literal["edm", "sigma"] = Field("edm", description="Conditioning value passed to the network: edm or sigma.")
     clamp_training_sigmas: bool = Field(True, description="Clamp training sigmas into the sampler range.")
     ema_decay: float | None = Field(0.999, description="EMA decay; null disables EMA.")
-    use_ortho_auxiliary_loss: bool = Field(True, description="Enable model orthogonal auxiliary loss when supported.")
-    use_router_auxiliary_loss: bool = Field(False, description="Enable router auxiliary loss collection when supported.")
     image_key: str | None = Field(None, description="Image tensor key for mapping batches.")
     non_blocking_to_device: bool = Field(True, description="Use non-blocking CUDA copies when possible.")
 
@@ -133,37 +131,35 @@ class ModelConfig(ConfigBase):
     sigma_hidden_dim: int = Field(384, ge=1)
     sigma_layers: int = Field(4, ge=1)
     sigma_fourier_scale: float = Field(16.0, gt=0)
-    num_experts: int = Field(4, ge=1)
+    spatial_num_experts: int = Field(4, ge=1)
+    expert_router_hidden_dim: int = Field(64, ge=1)
     attn_head_dim: int = Field(64, ge=1)
     rope_base: float = Field(500.0, gt=0)
     rope_max_size: int | tuple[int, int] | None = None
-    groups: int = Field(4, ge=1)
-    dense_inc: int = Field(12, ge=1)
+    dense_inc: int = Field(32, ge=1)
     dual_path_expansion_ratio: int = Field(4, ge=1)
-    stem_channels: int = Field(48, ge=1)
-    encoder_channels: tuple[int, ...] = (48, 96, 220)
-    encoder_blocks: tuple[int, ...] = (1, 2, 3)
-    decoder_blocks: tuple[int, ...] = (3, 2, 1)
-    decoder_channels: tuple[int, ...] | None = (220, 96, 48)
-    bottleneck_channels: int = Field(384, ge=1)
+    stem_channels: int = Field(64, ge=1)
+    encoder_channels: tuple[int, ...] = (64, 128, 224)
+    encoder_blocks: tuple[int, ...] = (2, 3, 5)
+    decoder_blocks: tuple[int, ...] = (5, 3, 2)
+    decoder_channels: tuple[int, ...] | None = (224, 128, 64)
+    bottleneck_channels: int = Field(512, ge=1)
     bottleneck_inner_channels: int = Field(512, ge=1)
-    bottleneck_layers: int = Field(4, ge=1)
+    bottleneck_layers: int = Field(9, ge=1)
     bottleneck_heads: int = Field(8, ge=1)
-    bottleneck_ffn_mult: float = Field(4.0, gt=0)
+    bottleneck_ffn_hidden_channels: int = Field(1408, ge=1)
     stage_transformer_blocks: int = Field(1, ge=0)
     stage_transformer_ffn_mult: float = Field(2.0, gt=0)
     use_qk_norm: bool = True
     mp_residual: bool = True
     encoder_attn_levels: tuple[int, ...] = (2,)
     decoder_attn_levels: tuple[int, ...] = (0,)
-    encoder_attn_heads: int = Field(4, ge=1)
-    decoder_attn_heads: int = Field(4, ge=1)
-    ortho_weight: float = Field(1.0e-6, ge=0.0)
+    encoder_attn_heads: int = Field(6, ge=1)
+    decoder_attn_heads: int = Field(6, ge=1)
+    expert_ortho_weight: float = Field(1.0e-5, ge=0.0)
     router_temperature: float = Field(1.0, gt=0)
-    router_balance_weight: float = Field(1.0e-6, ge=0.0)
-    router_entropy_weight: float = Field(0.0, ge=0.0)
-    sigma_cond_conv_roles: tuple[str, ...] = ("dual_path_spatial", "bottleneck_proj", "final")
-    gradient_checkpointing: bool = False
+    router_balance_weight: float = Field(0.01, ge=0.0)
+    gradient_checkpointing: bool = True
 
     @field_validator(
         "encoder_channels",
@@ -172,7 +168,6 @@ class ModelConfig(ConfigBase):
         "decoder_channels",
         "encoder_attn_levels",
         "decoder_attn_levels",
-        "sigma_cond_conv_roles",
         mode="before",
     )
     @classmethod
@@ -222,7 +217,7 @@ class ConditioningConfig(ConfigBase):
 class RuntimeConfig(ConfigBase):
     allow_tf32: bool = True
     channels_last: bool = True
-    torch_compile: bool = True
+    torch_compile: bool = False
     compile_backend: str | None = "inductor"
     compile_mode: str | None = "default"
     compile_fullgraph: bool = False

@@ -7,7 +7,7 @@ from typing import Any, Literal
 
 @dataclass
 class TorchCompileConfig:
-    enabled: bool = True
+    enabled: bool = False
     backend: str | None = "inductor"
     mode: str | None = "default"
     fullgraph: bool = False
@@ -52,9 +52,7 @@ class EDMConfig:
     s_noise: float = 1.0
     noise_conditioning: Literal["edm", "sigma"] = "edm"
     clamp_training_sigmas: bool = True
-    use_ortho_auxiliary_loss: bool = True
-    use_router_auxiliary_loss: bool = False
-    gradient_accumulation_steps: int = 8
+    gradient_accumulation_steps: int = 4
     max_grad_norm: float | None = 1.0
     ema_decay: float | None = 0.999
     channels_last: bool = True

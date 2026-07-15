@@ -8,8 +8,8 @@ paths:
 data:
   image_size: 128
   total_steps: 200000
-  batch_size: 16
-  gradient_accumulation_steps: 8
+  batch_size: 32
+  gradient_accumulation_steps: 4
   sample_mode: mixed
   num_workers: 4
   pin_memory: true
@@ -45,8 +45,6 @@ edm:
   noise_conditioning: edm
   clamp_training_sigmas: true
   ema_decay: 0.999
-  use_ortho_auxiliary_loss: true
-  use_router_auxiliary_loss: true
   image_key: null
   non_blocking_to_device: true
 
@@ -55,11 +53,11 @@ model:
   sigma_hidden_dim: 384
   sigma_layers: 4
   sigma_fourier_scale: 16.0
-  num_experts: 4
+  spatial_num_experts: 4
+  expert_router_hidden_dim: 64
   attn_head_dim: 64
   rope_base: 500.0
   rope_max_size: null
-  groups: 4
   dense_inc: 32
   dual_path_expansion_ratio: 4
   stem_channels: 64
@@ -68,10 +66,10 @@ model:
   decoder_blocks: [5, 3, 2]
   decoder_channels: [224, 128, 64]
   bottleneck_channels: 512
-  bottleneck_inner_channels: 576
-  bottleneck_layers: 4
-  bottleneck_heads: 9
-  bottleneck_ffn_mult: 4.0
+  bottleneck_inner_channels: 512
+  bottleneck_layers: 9
+  bottleneck_heads: 8
+  bottleneck_ffn_hidden_channels: 1408
   stage_transformer_blocks: 1
   stage_transformer_ffn_mult: 2.0
   use_qk_norm: true
@@ -80,11 +78,9 @@ model:
   decoder_attn_levels: [0]
   encoder_attn_heads: 6
   decoder_attn_heads: 6
-  ortho_weight: 0.000001
+  expert_ortho_weight: 0.00001
   router_temperature: 1.0
-  router_balance_weight: 0.000001
-  router_entropy_weight: 0.0
-  sigma_cond_conv_roles: [dual_path_spatial, bottleneck_proj, final]
+  router_balance_weight: 0.01
   gradient_checkpointing: true
 
 conditioning:
@@ -100,7 +96,7 @@ conditioning:
 runtime:
   allow_tf32: true
   channels_last: true
-  torch_compile: true
+  torch_compile: false
   compile_backend: inductor
   compile_mode: default
   compile_fullgraph: false

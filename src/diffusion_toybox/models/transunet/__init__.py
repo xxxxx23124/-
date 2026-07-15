@@ -13,7 +13,7 @@ from src.diffusion_toybox.models.transunet.config import TransUNetConfig
 from src.diffusion_toybox.models.transunet.layers import (
     Factory,
     RoPE2D,
-    SigmaCondConv2d,
+    SparseDepthwiseExpertConv2d,
 )
 from src.diffusion_toybox.models.transunet.model import DiffusionTransUNet
 
@@ -26,7 +26,7 @@ __all__ = [
     "DiffusionTransUNet",
     "Factory",
     "RoPE2D",
-    "SigmaCondConv2d",
+    "SparseDepthwiseExpertConv2d",
     "TextConditionEncoder",
     "TextCrossAttention",
     "TransUNetConfig",

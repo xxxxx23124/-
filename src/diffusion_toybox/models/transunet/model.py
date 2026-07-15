@@ -7,7 +7,10 @@ from src.diffusion_toybox.models.transunet.conditioning import (
     TextConditionEncoder,
 )
 from src.diffusion_toybox.models.transunet.config import TransUNetConfig, _to_2tuple
-from src.diffusion_toybox.models.transunet.layers import Factory, SigmaCondConv2d
+from src.diffusion_toybox.models.transunet.layers import (
+    Factory,
+    SparseDepthwiseExpertConv2d,
+)
 from src.diffusion_toybox.models.transunet.stages import (
     AttentiveDualPathStage,
     BottleneckTransformerStage,
@@ -35,14 +38,13 @@ class DiffusionTransUNet(nn.Module):
 
         factory = Factory(
             sigma_emb_dim=c.sigma_emb_dim,
-            convolution_kernel_group=c.num_experts,
+            spatial_num_experts=c.spatial_num_experts,
+            expert_router_hidden_dim=c.expert_router_hidden_dim,
             attn_head_dim=c.attn_head_dim,
             rope_height=rope_height,
             rope_width=rope_width,
             rope_base=c.rope_base,
             router_temperature=c.router_temperature,
-            collect_router_auxiliary_loss=c.collect_router_auxiliary_loss,
-            sigma_cond_conv_roles=c.sigma_cond_conv_roles,
             use_qk_norm=c.use_qk_norm,
             mp_residual=c.mp_residual
         )
@@ -80,7 +82,6 @@ class DiffusionTransUNet(nn.Module):
                 res_channels=res_channels,
                 num_blocks=num_blocks,
                 dense_inc=c.dense_inc,
-                groups=c.groups,
                 factory=factory,
                 attn_heads=attn_heads,
                 gradient_checkpointing=c.gradient_checkpointing,
@@ -107,7 +108,7 @@ class DiffusionTransUNet(nn.Module):
             factory=factory,
             text_context_dim=c.text_dim if c.conditioning_enabled else None,
             gradient_checkpointing=c.gradient_checkpointing,
-            ffn_mult=c.bottleneck_ffn_mult
+            ffn_hidden_channels=c.bottleneck_ffn_hidden_channels,
         )
 
         self.upsamples = nn.ModuleList()
@@ -131,7 +132,6 @@ class DiffusionTransUNet(nn.Module):
                 res_channels=res_channels,
                 num_blocks=num_blocks,
                 dense_inc=c.dense_inc,
-                groups=c.groups,
                 factory=factory,
                 attn_heads=attn_heads,
                 gradient_checkpointing=c.gradient_checkpointing,
@@ -144,9 +144,8 @@ class DiffusionTransUNet(nn.Module):
 
         self.final = SigmaToRGB(in_channels=current_channels, out_channels=out_channels, factory=factory)
 
-        # 在初始化时缓存所有 CondConv 层，避免每次计算 loss 时遍历整个网络
-        self.cond_conv_layers = [
-            m for m in self.modules() if isinstance(m, SigmaCondConv2d)
+        self.expert_conv_layers = [
+            m for m in self.modules() if isinstance(m, SparseDepthwiseExpertConv2d)
         ]
 
     def _validate_config(self):
@@ -168,8 +167,8 @@ class DiffusionTransUNet(nn.Module):
             raise ValueError("router_temperature must be positive.")
         if c.sigma_fourier_scale <= 0:
             raise ValueError("sigma_fourier_scale must be positive.")
-        if c.bottleneck_ffn_mult <= 0:
-            raise ValueError("bottleneck_ffn_mult must be positive.")
+        if c.bottleneck_ffn_hidden_channels <= 0:
+            raise ValueError("bottleneck_ffn_hidden_channels must be positive.")
         if not isinstance(c.stage_transformer_blocks, int) or isinstance(c.stage_transformer_blocks, bool):
             raise ValueError("stage_transformer_blocks must be an integer.")
         if c.stage_transformer_blocks < 0:
@@ -182,10 +181,10 @@ class DiffusionTransUNet(nn.Module):
             raise ValueError("dual_path_expansion_ratio must be positive.")
         if c.dense_inc <= 0:
             raise ValueError("dense_inc must be positive.")
-        if c.ortho_weight < 0:
-            raise ValueError("ortho_weight must be non-negative.")
-        if c.router_balance_weight < 0 or c.router_entropy_weight < 0:
-            raise ValueError("router auxiliary weights must be non-negative.")
+        if c.expert_ortho_weight < 0:
+            raise ValueError("expert_ortho_weight must be non-negative.")
+        if c.router_balance_weight < 0:
+            raise ValueError("router_balance_weight must be non-negative.")
         if c.text_max_length < 4:
             raise ValueError("text_max_length must be at least 4.")
         if c.text_dim <= 0 or c.text_layers <= 0 or c.text_heads <= 0:
@@ -233,13 +232,6 @@ class DiffusionTransUNet(nn.Module):
                 name=f"decoder attention level {level}"
             )
 
-        stage_channels = list(c.encoder_channels)
-        if c.decoder_channels is not None:
-            stage_channels.extend(c.decoder_channels)
-        stage_channels.append(c.bottleneck_channels)
-        for channels in stage_channels:
-            if channels % c.groups != 0:
-                raise ValueError(f"stage channel {channels} must be divisible by groups={c.groups}.")
         if c.stem_channels < c.encoder_channels[0]:
             raise ValueError("stem_channels must be >= the first encoder channel.")
 
@@ -324,49 +316,57 @@ class DiffusionTransUNet(nn.Module):
 
         return self.final(x, sigma_emb)
 
-    def set_router_auxiliary_loss_enabled(self, enabled: bool):
-        enabled = bool(enabled)
-        self.config.collect_router_auxiliary_loss = enabled
-        for module in self.cond_conv_layers:
-            module.set_router_auxiliary_loss_enabled(enabled)
-
     def get_ortho_auxiliary_loss(self, ortho_weight=None):
-        ortho_weight = self.config.ortho_weight if ortho_weight is None else ortho_weight
+        ortho_weight = self.config.expert_ortho_weight if ortho_weight is None else ortho_weight
         if ortho_weight <= 0:
             return next(self.parameters()).new_zeros(())
 
-        if not self.cond_conv_layers:
+        if not self.expert_conv_layers:
             return next(self.parameters()).new_zeros(())
 
         ortho_loss_total = next(self.parameters()).new_zeros(())
-        for module in self.cond_conv_layers:
+        for module in self.expert_conv_layers:
             ortho_loss_total += module.get_ortho_loss()
 
-        return ortho_weight * ortho_loss_total / len(self.cond_conv_layers)
+        return ortho_weight * ortho_loss_total / len(self.expert_conv_layers)
 
-    def get_router_auxiliary_loss(self, balance_weight=None, entropy_weight=None):
+    def get_router_auxiliary_loss(self, balance_weight=None):
         c = self.config
-        if not c.collect_router_auxiliary_loss:
-            return next(self.parameters()).new_zeros(())
-
         balance_weight = c.router_balance_weight if balance_weight is None else balance_weight
-        entropy_weight = c.router_entropy_weight if entropy_weight is None else entropy_weight
-
-        if balance_weight <= 0 and entropy_weight <= 0:
+        if balance_weight <= 0:
             return next(self.parameters()).new_zeros(())
 
         router_loss_total = next(self.parameters()).new_zeros(())
         router_loss_count = 0
-        for module in self.cond_conv_layers:
-            router_loss = module.get_router_loss(
-                balance_weight=balance_weight,
-                entropy_weight=entropy_weight
-            )
+        for module in self.expert_conv_layers:
+            router_loss = module.get_router_balance_loss()
             if router_loss is not None:
-                router_loss_total = router_loss_total + router_loss
+                router_loss_total = router_loss_total + balance_weight * router_loss
                 router_loss_count += 1
 
         if router_loss_count == 0:
             return router_loss_total
 
         return router_loss_total / router_loss_count
+
+    def get_expert_metrics(self) -> dict[str, torch.Tensor]:
+        usages: list[torch.Tensor] = []
+        entropies: list[torch.Tensor] = []
+        for module in self.expert_conv_layers:
+            hard_usage, soft_entropy = module.get_routing_metrics()
+            if hard_usage is not None:
+                usages.append(hard_usage)
+            if soft_entropy is not None:
+                entropies.append(soft_entropy)
+
+        if not usages:
+            return {}
+
+        mean_usage = torch.stack(usages).mean(dim=0)
+        metrics = {
+            f"expert_hard_usage_{expert_idx}": usage
+            for expert_idx, usage in enumerate(mean_usage)
+        }
+        if entropies:
+            metrics["expert_soft_entropy"] = torch.stack(entropies).mean()
+        return metrics

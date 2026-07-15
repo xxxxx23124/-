@@ -34,9 +34,9 @@ def tiny_inference_config() -> TrainConfig:
             "sigma_emb_dim": 8,
             "sigma_hidden_dim": 16,
             "sigma_layers": 1,
-            "num_experts": 1,
+            "spatial_num_experts": 1,
+            "expert_router_hidden_dim": 4,
             "attn_head_dim": 4,
-            "groups": 1,
             "dense_inc": 2,
             "dual_path_expansion_ratio": 2,
             "stem_channels": 4,
@@ -48,15 +48,14 @@ def tiny_inference_config() -> TrainConfig:
             "bottleneck_inner_channels": 8,
             "bottleneck_layers": 1,
             "bottleneck_heads": 2,
-            "bottleneck_ffn_mult": 2.0,
+            "bottleneck_ffn_hidden_channels": 16,
             "stage_transformer_blocks": 0,
             "encoder_attn_levels": [],
             "decoder_attn_levels": [],
             "encoder_attn_heads": 1,
             "decoder_attn_heads": 1,
-            "ortho_weight": 0.0,
+            "expert_ortho_weight": 0.0,
             "router_balance_weight": 0.0,
-            "sigma_cond_conv_roles": ["final"],
             "gradient_checkpointing": False,
         }
     )
@@ -69,13 +68,7 @@ def tiny_inference_config() -> TrainConfig:
             "text_ffn_mult": 2.0,
         }
     )
-    payload["edm"].update(
-        {
-            "sample_num_steps": 1,
-            "use_ortho_auxiliary_loss": False,
-            "use_router_auxiliary_loss": False,
-        }
-    )
+    payload["edm"].update({"sample_num_steps": 1})
     payload["runtime"].update(
         {
             "device": "cpu",

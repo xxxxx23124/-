@@ -4,7 +4,6 @@ from src.diffusion_toybox.config.loader import load_train_config_dict
 
 _TRAIN_DEFAULTS = load_train_config_dict()
 _DATA_DEFAULTS = _TRAIN_DEFAULTS["data"]
-_EDM_DEFAULTS = _TRAIN_DEFAULTS["edm"]
 _MODEL_DEFAULTS = _TRAIN_DEFAULTS["model"]
 _CONDITIONING_DEFAULTS = _TRAIN_DEFAULTS["conditioning"]
 
@@ -29,11 +28,11 @@ class TransUNetConfig:
     sigma_hidden_dim: int = _MODEL_DEFAULTS["sigma_hidden_dim"]
     sigma_layers: int = _MODEL_DEFAULTS["sigma_layers"]
     sigma_fourier_scale: float = _MODEL_DEFAULTS["sigma_fourier_scale"]
-    num_experts: int = _MODEL_DEFAULTS["num_experts"]
+    spatial_num_experts: int = _MODEL_DEFAULTS["spatial_num_experts"]
+    expert_router_hidden_dim: int = _MODEL_DEFAULTS["expert_router_hidden_dim"]
     attn_head_dim: int = _MODEL_DEFAULTS["attn_head_dim"]
     rope_base: float = _MODEL_DEFAULTS["rope_base"]
     rope_max_size: int | tuple[int, int] | None = _MODEL_DEFAULTS["rope_max_size"]
-    groups: int = _MODEL_DEFAULTS["groups"]
     dense_inc: int = _MODEL_DEFAULTS["dense_inc"]
     dual_path_expansion_ratio: int = _MODEL_DEFAULTS["dual_path_expansion_ratio"]
     stem_channels: int = _MODEL_DEFAULTS["stem_channels"]
@@ -45,7 +44,7 @@ class TransUNetConfig:
     bottleneck_inner_channels: int = _MODEL_DEFAULTS["bottleneck_inner_channels"]
     bottleneck_layers: int = _MODEL_DEFAULTS["bottleneck_layers"]
     bottleneck_heads: int = _MODEL_DEFAULTS["bottleneck_heads"]
-    bottleneck_ffn_mult: float = _MODEL_DEFAULTS["bottleneck_ffn_mult"]
+    bottleneck_ffn_hidden_channels: int = _MODEL_DEFAULTS["bottleneck_ffn_hidden_channels"]
     stage_transformer_blocks: int = _MODEL_DEFAULTS["stage_transformer_blocks"]
     stage_transformer_ffn_mult: float = _MODEL_DEFAULTS["stage_transformer_ffn_mult"]
     use_qk_norm: bool = _MODEL_DEFAULTS["use_qk_norm"]
@@ -54,12 +53,9 @@ class TransUNetConfig:
     decoder_attn_levels: tuple[int, ...] = _tuple_default("decoder_attn_levels")
     encoder_attn_heads: int = _MODEL_DEFAULTS["encoder_attn_heads"]
     decoder_attn_heads: int = _MODEL_DEFAULTS["decoder_attn_heads"]
-    ortho_weight: float = _MODEL_DEFAULTS["ortho_weight"]
+    expert_ortho_weight: float = _MODEL_DEFAULTS["expert_ortho_weight"]
     router_temperature: float = _MODEL_DEFAULTS["router_temperature"]
     router_balance_weight: float = _MODEL_DEFAULTS["router_balance_weight"]
-    router_entropy_weight: float = _MODEL_DEFAULTS["router_entropy_weight"]
-    collect_router_auxiliary_loss: bool = _EDM_DEFAULTS["use_router_auxiliary_loss"]
-    sigma_cond_conv_roles: tuple[str, ...] = _tuple_default("sigma_cond_conv_roles")
     gradient_checkpointing: bool = _MODEL_DEFAULTS["gradient_checkpointing"]
     conditioning_enabled: bool = _CONDITIONING_DEFAULTS["enabled"]
     text_max_length: int = _CONDITIONING_DEFAULTS["max_prompt_bytes"]
@@ -75,4 +71,3 @@ def _to_2tuple(value: int | tuple[int, int], name: str) -> tuple[int, int]:
     if isinstance(value, tuple) and len(value) == 2:
         return int(value[0]), int(value[1])
     raise ValueError(f"{name} must be an int or a tuple of two ints, got {value!r}.")
-

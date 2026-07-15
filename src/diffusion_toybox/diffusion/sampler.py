@@ -9,9 +9,7 @@ from src.diffusion_toybox.diffusion.config import EDMConfig
 from src.diffusion_toybox.diffusion.preconditioning import (
     EDMPrecond,
     as_edm_precond,
-    get_router_auxiliary_loss_enabled,
     raw_model,
-    set_router_auxiliary_loss_enabled,
 )
 from src.diffusion_toybox.diffusion.tensors import (
     ensure_finite_tensor,
@@ -116,9 +114,7 @@ def sample_edm(
         return unconditioned + guidance_scale * (conditioned - unconditioned)
 
     was_training = raw.training
-    previous_router_enabled = get_router_auxiliary_loss_enabled(denoiser)
     state_module.eval()
-    set_router_auxiliary_loss_enabled(denoiser, False)
 
     try:
         sigmas = edm_sigma_schedule(config, device=device, dtype=dtype, num_steps=num_steps)
@@ -177,10 +173,6 @@ def sample_edm(
         return ensure_finite_tensor("samples", x)
     finally:
         state_module.train(was_training)
-        restore_router_enabled = config.use_router_auxiliary_loss
-        if previous_router_enabled is not None:
-            restore_router_enabled = previous_router_enabled
-        set_router_auxiliary_loss_enabled(denoiser, restore_router_enabled)
 
 
 def maybe_ema_context(ema, model: nn.Module, use_ema: bool):

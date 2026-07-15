@@ -49,8 +49,6 @@ def _tiny_training_payload(data_path: Path, output_dir: Path) -> dict:
         {
             "sample_num_steps": 2,
             "ema_decay": None,
-            "use_ortho_auxiliary_loss": True,
-            "use_router_auxiliary_loss": True,
         }
     )
     payload["model"].update(
@@ -59,10 +57,10 @@ def _tiny_training_payload(data_path: Path, output_dir: Path) -> dict:
             "sigma_hidden_dim": 32,
             "sigma_layers": 2,
             "sigma_fourier_scale": 16.0,
-            "num_experts": 2,
+            "spatial_num_experts": 2,
+            "expert_router_hidden_dim": 8,
             "attn_head_dim": 4,
             "rope_max_size": 8,
-            "groups": 1,
             "dense_inc": 4,
             "dual_path_expansion_ratio": 2,
             "stem_channels": 8,
@@ -74,7 +72,7 @@ def _tiny_training_payload(data_path: Path, output_dir: Path) -> dict:
             "bottleneck_inner_channels": 16,
             "bottleneck_layers": 1,
             "bottleneck_heads": 4,
-            "bottleneck_ffn_mult": 2.0,
+            "bottleneck_ffn_hidden_channels": 32,
             "stage_transformer_blocks": 1,
             "stage_transformer_ffn_mult": 2.0,
             "encoder_attn_levels": [0],
@@ -87,7 +85,7 @@ def _tiny_training_payload(data_path: Path, output_dir: Path) -> dict:
     payload["runtime"].update(
         {
             "channels_last": False,
-            "torch_compile": True,
+            "torch_compile": False,
             "compile_backend": "inductor",
             "compile_mode": "default",
             "compile_fullgraph": False,
@@ -154,9 +152,6 @@ def main() -> None:
         if completed.returncode != 0:
             raise SystemExit(completed.returncode)
 
-        if "Graph break from `Tensor.item()`" in combined_output or "Tensor.item()" in combined_output:
-            raise SystemExit("Dynamo Tensor.item() graph break was reported during tiny CUDA training.")
-
         metrics_path = output_dir / "metrics.jsonl"
         events_path = output_dir / "events.jsonl"
         latest_path = output_dir / "checkpoints" / "latest.pt"
@@ -171,8 +166,8 @@ def main() -> None:
         setup_events = [event for event in events if event.get("type") == "setup"]
         if not setup_events:
             raise SystemExit("Tiny training did not emit a setup event.")
-        if setup_events[-1].get("payload", {}).get("torch_compile_enabled") is not True:
-            raise SystemExit("Tiny training did not enable torch.compile.")
+        if setup_events[-1].get("payload", {}).get("torch_compile_enabled") is not False:
+            raise SystemExit("Tiny sparse training unexpectedly enabled torch.compile.")
 
         metrics = _read_jsonl(metrics_path)
         latest_metrics = metrics[-1] if metrics else {}

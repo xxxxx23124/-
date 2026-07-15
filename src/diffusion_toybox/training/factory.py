@@ -126,7 +126,6 @@ def create_dataloader(config: TrainConfig, device: torch.device) -> DataLoader:
 def create_model(config: TrainConfig) -> DiffusionTransUNet:
     model_values = config.model.model_dump()
     model_values["image_size"] = config.data.image_size
-    model_values["collect_router_auxiliary_loss"] = config.edm.use_router_auxiliary_loss
     model_values.update(
         {
             "conditioning_enabled": config.conditioning.enabled,
@@ -194,8 +193,6 @@ def create_edm_config(config: TrainConfig) -> EDMConfig:
         s_noise=config.edm.s_noise,
         noise_conditioning=config.edm.noise_conditioning,
         clamp_training_sigmas=config.edm.clamp_training_sigmas,
-        use_ortho_auxiliary_loss=config.edm.use_ortho_auxiliary_loss,
-        use_router_auxiliary_loss=config.edm.use_router_auxiliary_loss,
         gradient_accumulation_steps=config.data.gradient_accumulation_steps,
         max_grad_norm=config.optimizer.max_grad_norm,
         ema_decay=config.edm.ema_decay,

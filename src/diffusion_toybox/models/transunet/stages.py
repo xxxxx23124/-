@@ -16,14 +16,9 @@ class DualPathBlock(nn.Module):
                  in_channels: int,
                  res_channels: int,
                  dense_inc: int,
-                 groups: int,
                  factory: Factory,
                  dual_path_expansion_ratio: int = 4, ):
         super().__init__()
-        if groups <= 0:
-            raise ValueError("groups must be positive.")
-        if res_channels % groups != 0:
-            raise ValueError(f"res_channels:{res_channels} must be divisible by groups:{groups}.")
         self.res_channels = res_channels
         self.conv1 = factory.get_conv(in_channels=in_channels,
                                       out_channels=res_channels,
@@ -31,13 +26,11 @@ class DualPathBlock(nn.Module):
                                       bias=False,
                                       role="dual_path_input")
 
-        self.conv2 = factory.get_conv(in_channels=res_channels,
-                                      out_channels=res_channels,
-                                      kernel_size=7,
-                                      padding=3,
-                                      groups=groups,
-                                      bias=False,
-                                      role="dual_path_spatial")
+        self.conv2 = factory.get_spatial_expert_conv(
+            channels=res_channels,
+            kernel_size=7,
+            padding=3,
+        )
 
         mid_channels = res_channels * dual_path_expansion_ratio
         self.conv3_up = factory.get_conv(in_channels=res_channels,
@@ -101,7 +94,6 @@ class DualPathStage(nn.Module):
                  res_channels: int,
                  num_blocks: int,
                  dense_inc: int,
-                 groups: int,
                  factory: Factory,
                  gradient_checkpointing: bool = False,
                  dual_path_expansion_ratio: int = 4):
@@ -121,7 +113,6 @@ class DualPathStage(nn.Module):
                 in_channels=current_channels,
                 res_channels=res_channels,
                 dense_inc=dense_inc,
-                groups=groups,
                 factory=factory,
                 dual_path_expansion_ratio=dual_path_expansion_ratio
             )
@@ -138,7 +129,7 @@ class DualPathStage(nn.Module):
             return x_in
 
         if self.training and self.gradient_checkpointing:
-            return checkpoint(main_path, x, sigma_emb, use_reentrant=False)
+            return checkpoint(main_path, x, sigma_emb, use_reentrant=False, preserve_rng_state=True)
         else:
             return main_path(x, sigma_emb)
 
@@ -250,7 +241,8 @@ class TransformerBlock(nn.Module):
                  channels: int,
                  factory: Factory,
                  num_heads: int = 8,
-                 ffn_mult: float = 4.0, ):
+                 ffn_mult: float = 4.0,
+                 ffn_hidden_channels: int | None = None):
         super().__init__()
         self.num_heads = num_heads
 
@@ -262,7 +254,7 @@ class TransformerBlock(nn.Module):
 
         self.rms2 = factory.get_rms(channels=channels)
 
-        inner_channels = max(1, int(channels * ffn_mult))
+        inner_channels = ffn_hidden_channels if ffn_hidden_channels is not None else max(1, int(channels * ffn_mult))
         self.ffn = factory.get_swiglu(channels=channels, inner_channels=inner_channels)
         self.ffn_scale = nn.Parameter(1e-2 * torch.ones(channels), requires_grad=True)
         self.mp_residual = factory.mp_residual
@@ -324,7 +316,7 @@ class SpatialTransformerStage(nn.Module):
             return tokens.transpose(1, 2).reshape(B, C, H, W)
 
         if self.training and self.gradient_checkpointing:
-            return checkpoint(main_path, x, sigma_emb, use_reentrant=False)
+            return checkpoint(main_path, x, sigma_emb, use_reentrant=False, preserve_rng_state=True)
         return main_path(x, sigma_emb)
 
 
@@ -339,7 +331,6 @@ class AttentiveDualPathStage(nn.Module):
                  res_channels: int,
                  num_blocks: int,
                  dense_inc: int,
-                 groups: int,
                  factory: Factory,
                  attn_heads: int | None = None,
                  gradient_checkpointing: bool = False,
@@ -352,7 +343,6 @@ class AttentiveDualPathStage(nn.Module):
             res_channels=res_channels,
             num_blocks=num_blocks,
             dense_inc=dense_inc,
-            groups=groups,
             factory=factory,
             gradient_checkpointing=gradient_checkpointing,
             dual_path_expansion_ratio=dual_path_expansion_ratio
@@ -435,7 +425,7 @@ class BottleneckTransformerStage(nn.Module):
                  factory: Factory,
                  text_context_dim: int | None = None,
                  gradient_checkpointing: bool = False,
-                 ffn_mult: float = 4.0, ):
+                 ffn_hidden_channels: int = 1408):
         super().__init__()
         self.gradient_checkpointing = bool(gradient_checkpointing)
 
@@ -455,7 +445,7 @@ class BottleneckTransformerStage(nn.Module):
                 channels=inner_channels,
                 factory=factory,
                 num_heads=num_heads,
-                ffn_mult=ffn_mult
+                ffn_hidden_channels=ffn_hidden_channels,
             )
             for _ in range(num_layers)
         ])
@@ -561,6 +551,7 @@ class BottleneckTransformerStage(nn.Module):
                     x,
                     sigma_emb,
                     use_reentrant=False,
+                    preserve_rng_state=True,
                 )
             if text_context_mask is None or task_ids is None:
                 raise ValueError("Text context mask and task_ids are required with text context.")
@@ -572,6 +563,7 @@ class BottleneckTransformerStage(nn.Module):
                 text_context_mask,
                 task_ids,
                 use_reentrant=False,
+                preserve_rng_state=True,
             )
         return main_path(x, sigma_emb, text_context, text_context_mask, task_ids)
 

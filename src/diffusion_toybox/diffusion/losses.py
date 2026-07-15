@@ -21,13 +21,6 @@ from src.diffusion_toybox.models.transunet.conditioning import (
 )
 
 
-def use_ortho_auxiliary_loss(config: EDMConfig) -> bool:
-    legacy_enabled = getattr(config, "use_auxiliary_loss", None)
-    if legacy_enabled is not None:
-        return bool(legacy_enabled)
-    return bool(config.use_ortho_auxiliary_loss)
-
-
 def sample_training_sigmas(
     batch_size: int,
     config: EDMConfig,
@@ -153,7 +146,7 @@ def get_auxiliary_losses(
     logs: dict[str, torch.Tensor] = {}
 
     ortho_loss_fn = getattr(raw, "get_ortho_auxiliary_loss", None)
-    if use_ortho_auxiliary_loss(config) and callable(ortho_loss_fn):
+    if callable(ortho_loss_fn):
         ortho_loss = ortho_loss_fn()
         if ortho_loss is not None:
             if not torch.is_tensor(ortho_loss):
@@ -163,7 +156,7 @@ def get_auxiliary_losses(
             logs["ortho_auxiliary_loss"] = ortho_loss.detach()
 
     router_loss_fn = getattr(raw, "get_router_auxiliary_loss", None)
-    if config.use_router_auxiliary_loss and callable(router_loss_fn):
+    if callable(router_loss_fn):
         router_loss = router_loss_fn()
         if router_loss is not None:
             if not torch.is_tensor(router_loss):
@@ -171,5 +164,16 @@ def get_auxiliary_losses(
             ensure_finite_scalar("router auxiliary loss", router_loss)
             total = total + router_loss
             logs["router_auxiliary_loss"] = router_loss.detach()
+
+    expert_metrics_fn = getattr(raw, "get_expert_metrics", None)
+    if callable(expert_metrics_fn):
+        expert_metrics = expert_metrics_fn()
+        if not isinstance(expert_metrics, dict):
+            raise TypeError("expert metrics must be a dict.")
+        for name, value in expert_metrics.items():
+            if not torch.is_tensor(value):
+                raise TypeError(f"expert metric {name!r} must be a Tensor.")
+            ensure_finite_scalar(f"expert metric {name}", value)
+            logs[name] = value.detach()
 
     return total, logs

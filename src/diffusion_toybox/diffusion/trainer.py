@@ -12,7 +12,6 @@ from src.diffusion_toybox.diffusion.losses import edm_loss, get_auxiliary_losses
 from src.diffusion_toybox.diffusion.preconditioning import (
     EDMPrecond,
     raw_model,
-    set_router_auxiliary_loss_enabled,
 )
 from src.diffusion_toybox.diffusion.runtime import (
     compile_model_for_edm,
@@ -61,17 +60,12 @@ class EDMTrainer:
         if not isinstance(torch_compile_config, TorchCompileConfig):
             raise TypeError("torch_compile must resolve to a TorchCompileConfig.")
 
-        set_router_auxiliary_loss_enabled(self.model, self.config.use_router_auxiliary_loss)
         self.forward_denoiser, self.torch_compile_enabled, self.torch_compile_skip_reason = compile_model_for_edm(
             self.denoiser,
             torch_compile_config,
         )
         self.ema = EMAModel(self.model, self.config.ema_decay) if self.config.ema_decay is not None else None
         self.optimizer.zero_grad(set_to_none=True)
-
-    def set_router_auxiliary_loss_enabled(self, enabled: bool) -> bool:
-        self.config.use_router_auxiliary_loss = bool(enabled)
-        return set_router_auxiliary_loss_enabled(self.model, enabled)
 
     def _extract_images(self, batch: Any) -> torch.Tensor:
         if torch.is_tensor(batch):

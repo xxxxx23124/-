@@ -96,7 +96,11 @@ python ../main.py web
 
 ## 训练输出
 
-默认 `configs/defaults/train.yaml` 构建的模型为 99,201,360 参数。模型和文字 Transformer 的 Linear、Conv、Attention、MLP 与归一化均不包含可学习 bias。默认使用 FP32、batch 4、梯度累积 32；在 16GB RTX 4090 Laptop 上完成一次含 AdamW step 的 smoke test 时，峰值 allocated 显存约为 5.52 GiB。
+默认 `configs/defaults/train.yaml` 构建的模型为 84,839,936 参数。20 个 DualPathBlock 的 7×7 空间卷积采用四专家 depthwise 核，每张图由 sigma-only 路由器以稀疏 Top-1 方式只执行一个专家；其余卷积全部共享。模型和文字 Transformer 的 Linear、Conv、Attention、MLP 与归一化均不包含可学习 bias。
+
+默认训练使用 FP32、TF32、channels-last、gradient checkpointing、batch 32、梯度累积 4，有效 batch 为 128。全模型 `torch.compile` 默认关闭，以免动态稀疏分派反复捕获计算图。在 RTX 4090 Laptop 16GB 上完成一次完整 AdamW step 的实测结果为：峰值 allocated 11.37 GiB、reserved 13.53 GiB、step 后剩余显存 1.10 GiB、吞吐 8.85 images/s。可用 `python scripts/benchmark_default_model.py` 复验硬门槛。
+
+开始完整 200k-step 训练前，应运行 `python scripts/check_capacity.py`。该脚本关闭数据增强与 condition dropout，物化固定的 256 条 full-image/mosaic 1:1 样本并训练 2,000 步；只有两项任务最后 100 步平均 loss 都低于最初 100 步的 50% 才返回成功。
 
 默认数据模式为 `mixed`，每个 batch 按 1:1 混合原始 128×128 整图与 2×2 四格，要求 HDF5 同时包含等长的 `images` 和 `metadata_json`。训练短语由 `leaf_style`、`leaf_category` 和 `palette.name` 自动生成；旁路 `metadata.jsonl` 不会在训练启动时整文件扫描。
 
@@ -115,7 +119,7 @@ python ../main.py web
 
 - 数据集默认采用 fail-fast 策略：坏图片、缺失 HDF5 或损坏样本会直接报错并指出来源。需要跳过坏样本时，设置 `data.bad_sample_policy: skip` 和 `data.max_bad_sample_retries`。
 - 条件训练使用 `data.sample_mode: mixed` 或 `mosaic_2x2`；`mixed` 要求偶数 batch 以保持严格 1:1。无条件单图训练需关闭条件并使用 `sample_mode: single`。
-- `runtime.compile_fallback_to_eager` 默认是 `false`，`torch.compile` 初始化失败会直接暴露；显式设为 `true` 才允许回退到 eager，并在 setup event 中记录跳过原因。
+- `runtime.torch_compile` 默认是 `false`。若实验性开启，`runtime.compile_fallback_to_eager` 默认仍为 `false`，compile 初始化失败会直接暴露；显式设为 `true` 才允许回退到 eager，并在 setup event 中记录跳过原因。
 - Web run 状态使用固定枚举；后端重启后仍可能存在但已脱离当前管理器的 run 会显示为 `orphaned`。
 
 ## 测试

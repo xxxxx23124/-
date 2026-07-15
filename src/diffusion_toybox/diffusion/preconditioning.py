@@ -71,20 +71,3 @@ def raw_model(model: nn.Module) -> nn.Module:
 def as_edm_precond(model: nn.Module) -> EDMPrecond | None:
     model = unwrap_compiled_module(model)
     return model if isinstance(model, EDMPrecond) else None
-
-
-def set_router_auxiliary_loss_enabled(model: nn.Module, enabled: bool) -> bool:
-    raw = raw_model(model)
-    setter = getattr(raw, "set_router_auxiliary_loss_enabled", None)
-    if callable(setter):
-        setter(bool(enabled))
-        return True
-    return False
-
-
-def get_router_auxiliary_loss_enabled(model: nn.Module) -> bool | None:
-    raw = raw_model(model)
-    config = getattr(raw, "config", None)
-    if config is not None and hasattr(config, "collect_router_auxiliary_loss"):
-        return bool(config.collect_router_auxiliary_loss)
-    return None

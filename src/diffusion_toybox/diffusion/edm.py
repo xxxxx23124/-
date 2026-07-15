@@ -16,7 +16,6 @@ from src.diffusion_toybox.diffusion.preconditioning import (
     EDMPrecond,
     as_edm_precond,
     raw_model,
-    set_router_auxiliary_loss_enabled,
 )
 from src.diffusion_toybox.diffusion.runtime import compile_model_for_edm
 from src.diffusion_toybox.diffusion.sampler import edm_sigma_schedule, sample_edm
@@ -39,5 +38,4 @@ __all__ = [
     "sample_edm",
     "sample_training_sigmas",
     "save_checkpoint",
-    "set_router_auxiliary_loss_enabled",
 ]

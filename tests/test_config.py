@@ -21,16 +21,19 @@ class ConfigTests(unittest.TestCase):
         restored = TrainConfig.from_mapping(payload)
         self.assertEqual(restored.effective_batch_size, config.effective_batch_size)
         self.assertEqual(restored.effective_batch_size, 128)
-        self.assertEqual(payload["data"]["batch_size"], 4)
-        self.assertEqual(payload["data"]["gradient_accumulation_steps"], 32)
+        self.assertEqual(payload["data"]["batch_size"], 32)
+        self.assertEqual(payload["data"]["gradient_accumulation_steps"], 4)
         self.assertEqual(payload["data"]["sample_mode"], "mixed")
         self.assertEqual(payload["data"]["image_size"], 128)
         self.assertEqual(payload["data"]["bad_sample_policy"], "raise")
         self.assertEqual(payload["data"]["max_bad_sample_retries"], 8)
-        self.assertIs(payload["edm"]["use_router_auxiliary_loss"], True)
+        self.assertEqual(payload["model"]["spatial_num_experts"], 4)
+        self.assertEqual(payload["model"]["bottleneck_ffn_hidden_channels"], 1408)
+        self.assertNotIn("use_router_auxiliary_loss", payload["edm"])
         self.assertIs(payload["conditioning"]["enabled"], True)
         self.assertEqual(payload["conditioning"]["guidance_scale"], 3.0)
         self.assertIs(payload["runtime"]["compile_fallback_to_eager"], False)
+        self.assertIs(payload["runtime"]["torch_compile"], False)
         self.assertEqual(payload["outputs"]["checkpoint_every"], 1000)
         self.assertEqual(payload["outputs"]["checkpoint_keep_last"], 3)
         self.assertEqual(payload["outputs"]["loss_spike_threshold"], 2.0)
@@ -41,11 +44,14 @@ class ConfigTests(unittest.TestCase):
     def test_partial_config_inherits_yaml_defaults(self) -> None:
         config = TrainConfig.from_mapping({"data": {"batch_size": 4}})
         self.assertEqual(config.data.batch_size, 4)
-        self.assertIs(config.edm.use_router_auxiliary_loss, True)
+        self.assertEqual(config.model.spatial_num_experts, 4)
 
-    def test_explicit_false_overrides_yaml_default(self) -> None:
-        config = TrainConfig.from_mapping({"edm": {"use_router_auxiliary_loss": False}})
-        self.assertIs(config.edm.use_router_auxiliary_loss, False)
+    def test_zero_auxiliary_weights_are_valid(self) -> None:
+        config = TrainConfig.from_mapping(
+            {"model": {"expert_ortho_weight": 0.0, "router_balance_weight": 0.0}}
+        )
+        self.assertEqual(config.model.expert_ortho_weight, 0.0)
+        self.assertEqual(config.model.router_balance_weight, 0.0)
 
     def test_spike_thresholds_can_be_disabled(self) -> None:
         config = TrainConfig.from_mapping(
@@ -117,13 +123,17 @@ class ConfigTests(unittest.TestCase):
         self.assertIn("grad_norm_spike_threshold", output_keys)
         self.assertNotIn("sample_every", output_keys)
         self.assertNotIn("save_every", output_keys)
+        model_group = next(group for group in schema["groups"] if group["key"] == "model")
+        model_keys = [field["key"] for field in model_group["fields"]]
+        self.assertIn("spatial_num_experts", model_keys)
+        self.assertIn("bottleneck_ffn_hidden_channels", model_keys)
+        self.assertNotIn("groups", model_keys)
+        self.assertNotIn("router_entropy_weight", model_keys)
 
-    def test_default_model_is_near_target_parameter_count(self) -> None:
+    def test_default_model_has_exact_target_parameter_count(self) -> None:
         model = create_model(default_train_config())
         total = count_model_parameters(model)["total"]
-        self.assertEqual(total, 99_201_360)
-        self.assertGreaterEqual(total, 95_000_000)
-        self.assertLessEqual(total, 105_000_000)
+        self.assertEqual(total, 84_839_936)
 
 
 if __name__ == "__main__":
