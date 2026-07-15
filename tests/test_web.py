@@ -46,11 +46,15 @@ class WebTests(unittest.TestCase):
         client = TestClient(app)
         response = client.get("/api/configs/default")
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()["data"]["batch_size"], 32)
-        self.assertEqual(response.json()["data"]["sample_mode"], "mixed")
-        self.assertIs(response.json()["conditioning"]["enabled"], True)
-        self.assertEqual(response.json()["model"]["spatial_num_experts"], 4)
-        self.assertNotIn("use_router_auxiliary_loss", response.json()["edm"])
+        payload = response.json()
+        self.assertEqual(payload["data"]["batch_size"], 32)
+        self.assertEqual(payload["data"]["sample_mode"], "mixed")
+        self.assertIs(payload["conditioning"]["enabled"], True)
+        self.assertEqual(payload["model"]["spatial_num_experts"], 4)
+        self.assertIs(payload["runtime"]["torch_compile"], False)
+        self.assertIsNone(payload["runtime"]["compile_dynamic"])
+        self.assertIs(payload["optimizer"]["adamw_foreach"], False)
+        self.assertNotIn("use_router_auxiliary_loss", payload["edm"])
 
     def test_frontend_dist_environment_override(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -62,13 +66,36 @@ class WebTests(unittest.TestCase):
         client = TestClient(app)
         response = client.get("/api/configs/schema")
         self.assertEqual(response.status_code, 200)
-        model_group = next(group for group in response.json()["groups"] if group["key"] == "model")
+        schema = response.json()
+        defaults = client.get("/api/configs/default").json()
+        for group in schema["groups"]:
+            for field in group["fields"]:
+                expected = defaults[group["key"]][field["key"]]
+                self.assertEqual(field["default"], expected, f"{group['key']}.{field['key']}")
+                self.assertIs(type(field["default"]), type(expected), f"{group['key']}.{field['key']}")
+
+        model_group = next(group for group in schema["groups"] if group["key"] == "model")
         expert_field = next(field for field in model_group["fields"] if field["key"] == "spatial_num_experts")
         self.assertEqual(expert_field["default"], 4)
-        outputs_group = next(group for group in response.json()["groups"] if group["key"] == "outputs")
+        outputs_group = next(group for group in schema["groups"] if group["key"] == "outputs")
         checkpoint_field = next(field for field in outputs_group["fields"] if field["key"] == "checkpoint_every")
         self.assertEqual(checkpoint_field["default"], 1000)
         self.assertIs(checkpoint_field["nullable"], True)
+
+        runtime_group = next(group for group in schema["groups"] if group["key"] == "runtime")
+        runtime_fields = {field["key"]: field for field in runtime_group["fields"]}
+        self.assertEqual(runtime_fields["torch_compile"]["type"], "boolean")
+        self.assertIs(runtime_fields["torch_compile"]["nullable"], False)
+        self.assertIs(runtime_fields["torch_compile"]["default"], False)
+        self.assertEqual(runtime_fields["compile_dynamic"]["type"], "boolean")
+        self.assertIs(runtime_fields["compile_dynamic"]["nullable"], True)
+        self.assertIsNone(runtime_fields["compile_dynamic"]["default"])
+
+        optimizer_group = next(group for group in schema["groups"] if group["key"] == "optimizer")
+        adamw_foreach = next(field for field in optimizer_group["fields"] if field["key"] == "adamw_foreach")
+        self.assertEqual(adamw_foreach["type"], "boolean")
+        self.assertIs(adamw_foreach["nullable"], True)
+        self.assertIs(adamw_foreach["default"], False)
 
     def test_legacy_config_api_is_removed(self) -> None:
         client = TestClient(app)

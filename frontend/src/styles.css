@@ -360,6 +360,7 @@ button:disabled {
 }
 
 .field input,
+.field select,
 .field textarea {
   background: #ffffff;
   border: 1px solid #cbd6cf;
@@ -377,16 +378,25 @@ button:disabled {
 
 .boolean-field {
   align-content: start;
-  grid-template-columns: minmax(0, 1fr) auto;
+  column-gap: 8px;
+  grid-template-columns: auto minmax(0, 1fr);
 }
 
 .boolean-field .field-help {
   grid-column: 1 / -1;
 }
 
+.boolean-field .field-label {
+  grid-column: 2;
+  grid-row: 1;
+}
+
 .boolean-field input {
+  grid-column: 1;
+  grid-row: 1;
   height: 18px;
   margin-top: 2px;
+  padding: 0;
   width: 18px;
 }
 
