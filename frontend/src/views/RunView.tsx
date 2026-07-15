@@ -1,4 +1,4 @@
-import type { MetricRecord, RunEvent, RunRecord } from "../types";
+import type { MetricRecord, RunEvent, RunRecord, SampleRequest } from "../types";
 import { RunDetail } from "../components/RunDetail";
 
 export function RunView({
@@ -16,7 +16,7 @@ export function RunView({
   events: RunEvent[];
   metrics: MetricRecord[];
   onStop: () => void;
-  onSample: () => void;
+  onSample: (request: SampleRequest) => void;
   onCheckpoint: () => void;
   onResume: () => void;
   busy: {

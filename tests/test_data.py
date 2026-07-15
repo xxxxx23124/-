@@ -1,15 +1,50 @@
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+import h5py
+import numpy as np
+import torch
 from PIL import Image
 
 from src.diffusion_toybox.data.fractal_dataset import FractalDataset
+from src.diffusion_toybox.models.transunet.conditioning import (
+    BytePromptTokenizer,
+    metadata_to_prompt,
+)
 
 
 class FractalDatasetTests(unittest.TestCase):
+    @staticmethod
+    def _write_hdf5(path: Path, *, include_metadata: bool = True) -> list[dict]:
+        colors = [0, 64, 128, 255]
+        metadata = [
+            {
+                "leaf_style": f"style_{index}",
+                "leaf_category": f"category_{index}",
+                "palette": {"name": f"palette_{index}"},
+            }
+            for index in range(4)
+        ]
+        images = np.stack(
+            [np.full((8, 8, 3), color, dtype=np.uint8) for color in colors],
+            axis=0,
+        )
+        with h5py.File(path, "w") as hdf5_file:
+            hdf5_file.create_dataset("images", data=images)
+            if include_metadata:
+                string_dtype = h5py.string_dtype(encoding="utf-8")
+                hdf5_file.create_dataset(
+                    "metadata_json",
+                    data=[json.dumps(item) for item in metadata],
+                    dtype=string_dtype,
+                )
+        return metadata
+
     def test_missing_image_directory_fails_fast(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             missing = Path(tmp) / "missing"
@@ -52,6 +87,48 @@ class FractalDatasetTests(unittest.TestCase):
 
             with self.assertRaisesRegex(RuntimeError, "after 1 attempts"):
                 _ = dataset[0]
+
+    def test_mosaic_preserves_slot_image_prompt_pairs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "fractals.h5"
+            metadata = self._write_hdf5(path)
+            dataset = FractalDataset(
+                root=path,
+                image_size=8,
+                sample_mode="mosaic_2x2",
+                max_prompt_bytes=64,
+                random_horizontal_flip=False,
+                random_geometric_augment=False,
+            )
+
+            with patch.object(dataset, "_mosaic_indices", return_value=[0, 1, 2, 3]):
+                sample = dataset[0]
+            dataset.close()
+
+            self.assertEqual(tuple(sample["images"].shape), (3, 8, 8))
+            quadrant_values = [
+                sample["images"][:, 1, 1].mean(),
+                sample["images"][:, 1, 5].mean(),
+                sample["images"][:, 5, 1].mean(),
+                sample["images"][:, 5, 5].mean(),
+            ]
+            expected_values = [color / 127.5 - 1.0 for color in (0, 64, 128, 255)]
+            self.assertTrue(
+                torch.allclose(torch.stack(quadrant_values), torch.tensor(expected_values), atol=1.0e-6)
+            )
+
+            tokenizer = BytePromptTokenizer(64)
+            expected_ids, expected_mask = tokenizer.encode_prompts([metadata_to_prompt(item) for item in metadata])
+            self.assertTrue(torch.equal(sample["token_ids"], expected_ids))
+            self.assertTrue(torch.equal(sample["token_mask"], expected_mask))
+
+    def test_mosaic_requires_matching_embedded_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "fractals.h5"
+            self._write_hdf5(path, include_metadata=False)
+
+            with self.assertRaisesRegex(KeyError, "metadata_json"):
+                FractalDataset(root=path, image_size=8, sample_mode="mosaic_2x2")
 
 
 if __name__ == "__main__":

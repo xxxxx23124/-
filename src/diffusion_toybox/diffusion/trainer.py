@@ -99,6 +99,25 @@ class EDMTrainer:
             images = images.contiguous(memory_format=torch.channels_last)
         return ensure_image_batch("batch images", images)
 
+    def prepare_conditioning(self, batch: Any, batch_size: int) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        if not isinstance(batch, Mapping):
+            return None, None
+        token_ids = batch.get("token_ids")
+        token_mask = batch.get("token_mask")
+        if token_ids is None and token_mask is None:
+            return None, None
+        if not torch.is_tensor(token_ids) or not torch.is_tensor(token_mask):
+            raise TypeError("Mapping batch token_ids and token_mask must both be tensors.")
+        if token_ids.shape != token_mask.shape or token_ids.ndim != 3:
+            raise ValueError("Batch token_ids and token_mask must have matching [B, 4, L] shapes.")
+        if token_ids.shape[0] != batch_size:
+            raise ValueError("Condition batch size must match image batch size.")
+        non_blocking = self.config.non_blocking_to_device and self.device.type == "cuda"
+        return (
+            token_ids.to(device=self.device, dtype=torch.long, non_blocking=non_blocking),
+            token_mask.to(device=self.device, dtype=torch.bool, non_blocking=non_blocking),
+        )
+
     def train_batch(
         self,
         batch: Any,
@@ -109,8 +128,23 @@ class EDMTrainer:
         batch_global_step = self.global_step
         batch_micro_step = self.micro_step + 1
         images = self.prepare_images(batch)
+        token_ids, token_mask = self.prepare_conditioning(batch, images.shape[0])
+        if token_mask is not None and self.config.condition_dropout > 0:
+            dropped = torch.rand(
+                (images.shape[0],),
+                device=self.device,
+                generator=generator,
+            ) < self.config.condition_dropout
+            token_mask = token_mask & ~dropped[:, None, None]
 
-        loss, logs = edm_loss(self.forward_denoiser, images, self.config, generator=generator)
+        loss, logs = edm_loss(
+            self.forward_denoiser,
+            images,
+            self.config,
+            generator=generator,
+            token_ids=token_ids,
+            token_mask=token_mask,
+        )
         aux_loss, aux_logs = get_auxiliary_losses(self.model, self.config, images.device, images.dtype)
         total_loss = loss + aux_loss
 
@@ -212,6 +246,9 @@ class EDMTrainer:
         generator: torch.Generator | None = None,
         latents: torch.Tensor | None = None,
         clamp: bool = False,
+        token_ids: torch.Tensor | None = None,
+        token_mask: torch.Tensor | None = None,
+        guidance_scale: float | None = None,
     ) -> torch.Tensor:
         with maybe_ema_context(self.ema, self.model, use_ema):
             return sample_edm(
@@ -222,6 +259,9 @@ class EDMTrainer:
                 generator=generator,
                 latents=latents,
                 clamp=clamp,
+                token_ids=token_ids,
+                token_mask=token_mask,
+                guidance_scale=guidance_scale,
             )
 
     def state_dict(self) -> dict[str, Any]:

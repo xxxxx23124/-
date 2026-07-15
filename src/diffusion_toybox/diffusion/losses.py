@@ -70,6 +70,8 @@ def edm_loss(
     generator: torch.Generator | None = None,
     noise: torch.Tensor | None = None,
     sigmas: torch.Tensor | None = None,
+    token_ids: torch.Tensor | None = None,
+    token_mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     precond = as_edm_precond(denoiser)
     config = config or (precond.config if precond is not None else EDMConfig())
@@ -96,7 +98,12 @@ def edm_loss(
 
     sigma_img = append_dims(sigmas, images.ndim)
     noisy_images = images + noise * sigma_img
-    denoised = denoiser(noisy_images, sigmas)
+    if token_ids is None and token_mask is None:
+        denoised = denoiser(noisy_images, sigmas)
+    elif token_ids is None or token_mask is None:
+        raise ValueError("token_ids and token_mask must be provided together.")
+    else:
+        denoised = denoiser(noisy_images, sigmas, token_ids, token_mask)
     if not torch.is_tensor(denoised):
         raise TypeError("denoiser output must be a Tensor.")
     ensure_same_shape("denoiser output", denoised, images, expected_name="images")

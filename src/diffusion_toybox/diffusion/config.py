@@ -61,6 +61,8 @@ class EDMConfig:
     allow_tf32: bool = True
     image_key: str | None = None
     non_blocking_to_device: bool = True
+    condition_dropout: float = 0.0
+    guidance_scale: float = 1.0
     torch_compile: TorchCompileConfig | Mapping[str, Any] | None = field(default_factory=TorchCompileConfig)
 
     def __post_init__(self) -> None:
@@ -100,3 +102,7 @@ class EDMConfig:
             raise ValueError("ema_decay must be in [0, 1) or None.")
         if self.noise_conditioning not in {"edm", "sigma"}:
             raise ValueError("noise_conditioning must be either 'edm' or 'sigma'.")
+        if not 0.0 <= self.condition_dropout <= 1.0:
+            raise ValueError("condition_dropout must be in [0, 1].")
+        if self.guidance_scale < 0:
+            raise ValueError("guidance_scale must be non-negative.")

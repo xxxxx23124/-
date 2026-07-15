@@ -634,6 +634,43 @@ button:disabled {
   overflow: hidden;
 }
 
+.sample-prompt-grid {
+  display: grid;
+  gap: 8px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  margin-bottom: 8px;
+}
+
+.sample-prompt-grid label,
+.guidance-field {
+  color: #4a5b52;
+  display: grid;
+  font-size: 11px;
+  font-weight: 700;
+  gap: 4px;
+}
+
+.sample-prompt-grid textarea,
+.guidance-field input {
+  background: #fbfcfa;
+  border: 1px solid #cad5cd;
+  border-radius: 7px;
+  color: #203128;
+  font: inherit;
+  padding: 7px 8px;
+}
+
+.sample-prompt-grid textarea {
+  min-height: 68px;
+  resize: vertical;
+}
+
+.guidance-field {
+  align-items: center;
+  grid-template-columns: auto minmax(80px, 120px);
+  margin-bottom: 10px;
+}
+
 .sample-frame img {
   display: block;
   max-height: 360px;
@@ -806,5 +843,9 @@ button:disabled {
 
   .run-row {
     flex-basis: 78vw;
+  }
+
+  .sample-prompt-grid {
+    grid-template-columns: 1fr;
   }
 }

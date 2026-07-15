@@ -1,16 +1,25 @@
+import json
 import os
 import random
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal
 
+import torch
 from PIL import Image
 from torch.utils.data import Dataset
 from torchvision import transforms
 
+from src.diffusion_toybox.models.transunet.conditioning import (
+    BytePromptTokenizer,
+    metadata_to_prompt,
+)
+
 HDF5_IMAGE_DATASET = "images"
+HDF5_METADATA_DATASET = "metadata_json"
 HDF5_EXTENSIONS = (".h5", ".hdf5")
 BadSamplePolicy = Literal["raise", "skip"]
+SampleMode = Literal["single", "mosaic_2x2"]
 
 
 class RandomDihedralTransform:
@@ -43,6 +52,9 @@ class FractalDataset(Dataset):
         image_size: int = 128,
         extensions: Sequence[str] | None = None,
         hdf5_dataset: str = HDF5_IMAGE_DATASET,
+        hdf5_metadata_dataset: str = HDF5_METADATA_DATASET,
+        sample_mode: SampleMode = "single",
+        max_prompt_bytes: int = 96,
         random_horizontal_flip: bool = True,
         random_geometric_augment: bool = True,
         bad_sample_policy: BadSamplePolicy = "raise",
@@ -53,24 +65,37 @@ class FractalDataset(Dataset):
             raise ValueError("bad_sample_policy must be 'raise' or 'skip'.")
         if max_bad_sample_retries < 0:
             raise ValueError("max_bad_sample_retries must be non-negative.")
+        if sample_mode not in {"single", "mosaic_2x2"}:
+            raise ValueError("sample_mode must be 'single' or 'mosaic_2x2'.")
+        if sample_mode == "mosaic_2x2" and image_size % 2 != 0:
+            raise ValueError("mosaic_2x2 requires an even image_size.")
         if root is None:
             root = Path(__file__).resolve().parent / "generated_fractals" / "fractals.h5"
         self.root = Path(root)
         self.extensions = tuple(ext.lower() for ext in (extensions or (".png", ".jpg", ".jpeg", ".bmp")))
         self.hdf5_dataset = hdf5_dataset
+        self.hdf5_metadata_dataset = hdf5_metadata_dataset
+        self.sample_mode = sample_mode
+        self.image_size = int(image_size)
+        self.tile_size = image_size // 2 if sample_mode == "mosaic_2x2" else image_size
+        self.tokenizer = BytePromptTokenizer(max_prompt_bytes) if sample_mode == "mosaic_2x2" else None
         self.bad_sample_policy = bad_sample_policy
         self.max_bad_sample_retries = max_bad_sample_retries
         self._hdf5_file = None
         self._hdf5_length = 0
         self._uses_hdf5 = self.root.suffix.lower() in HDF5_EXTENSIONS
+        if self.sample_mode == "mosaic_2x2" and not self._uses_hdf5:
+            raise ValueError("mosaic_2x2 requires an HDF5 dataset with embedded metadata_json.")
         self.image_paths = [] if self._uses_hdf5 else self._scan_images(self.root)
         if self._uses_hdf5:
             self._hdf5_length = self._read_hdf5_length(self.root, self.hdf5_dataset)
+        if self.sample_mode == "mosaic_2x2" and self._hdf5_length < 4:
+            raise ValueError("mosaic_2x2 requires at least four HDF5 samples.")
 
         transform_steps = [
             transforms.Lambda(
-                lambda img: img if img.size == (image_size, image_size)
-                else transforms.functional.resize(img, (image_size, image_size))
+                lambda img: img if img.size == (self.tile_size, self.tile_size)
+                else transforms.functional.resize(img, (self.tile_size, self.tile_size))
             )
         ]
         if random_geometric_augment:
@@ -102,6 +127,16 @@ class FractalDataset(Dataset):
             dataset = hdf5_file[dataset_name]
             if dataset.ndim != 4 or dataset.shape[-1] != 3:
                 raise ValueError(f"Expected HDF5 images shaped (N, H, W, 3), got {dataset.shape}.")
+            if self.sample_mode == "mosaic_2x2":
+                if self.hdf5_metadata_dataset not in hdf5_file:
+                    raise KeyError(
+                        f"HDF5 dataset {self.hdf5_metadata_dataset!r} not found in: {path}"
+                    )
+                metadata_dataset = hdf5_file[self.hdf5_metadata_dataset]
+                if metadata_dataset.ndim != 1 or len(metadata_dataset) != len(dataset):
+                    raise ValueError(
+                        "HDF5 metadata_json must be one-dimensional and match the images length."
+                    )
             return int(dataset.shape[0])
 
     def _import_h5py(self):
@@ -165,6 +200,19 @@ class FractalDataset(Dataset):
         with Image.open(path) as image_file:
             return image_file.convert("RGB")
 
+    def _load_metadata(self, idx: int) -> dict:
+        if not self._uses_hdf5:
+            raise RuntimeError("Condition metadata is only available for HDF5 datasets.")
+        raw = self._get_hdf5_file()[self.hdf5_metadata_dataset][idx]
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8")
+        if not isinstance(raw, str):
+            raise TypeError(f"Metadata row {idx} must be UTF-8 JSON text.")
+        value = json.loads(raw)
+        if not isinstance(value, dict):
+            raise TypeError(f"Metadata row {idx} must decode to an object.")
+        return value
+
     def _transform_sample(self, idx: int):
         try:
             return self.transform(self._load_image(idx))
@@ -172,9 +220,77 @@ class FractalDataset(Dataset):
             source = self._source_for_index(idx)
             raise RuntimeError(f"Failed to load fractal sample {source}: {exc}") from exc
 
+    def _transform_conditioned_sample(self, idx: int) -> tuple[torch.Tensor, str]:
+        try:
+            image = self.transform(self._load_image(idx))
+            prompt = metadata_to_prompt(self._load_metadata(idx))
+            return image, prompt
+        except Exception as exc:
+            source = self._source_for_index(idx)
+            raise RuntimeError(f"Failed to load conditioned fractal sample {source}: {exc}") from exc
+
+    def _conditioned_sample_with_policy(
+        self,
+        idx: int,
+        excluded: set[int],
+    ) -> tuple[int, torch.Tensor, str]:
+        if self.bad_sample_policy == "raise":
+            image, prompt = self._transform_conditioned_sample(idx)
+            return idx, image, prompt
+
+        last_error: RuntimeError | None = None
+        for offset in range(self.max_bad_sample_retries + len(excluded) + 1):
+            candidate = (idx + offset) % len(self)
+            if candidate in excluded:
+                continue
+            try:
+                image, prompt = self._transform_conditioned_sample(candidate)
+                return candidate, image, prompt
+            except RuntimeError as exc:
+                last_error = exc
+                print(f"Skipping bad fractal sample: {exc}", flush=True)
+                if offset >= self.max_bad_sample_retries:
+                    break
+        raise RuntimeError(
+            f"Failed to load conditioned sample {idx} after bounded retries."
+        ) from last_error
+
+    def _mosaic_indices(self, idx: int) -> list[int]:
+        choices = random.sample(range(len(self) - 1), 3)
+        indices = [idx, *(choice if choice < idx else choice + 1 for choice in choices)]
+        random.shuffle(indices)
+        return indices
+
+    def _mosaic_sample(self, idx: int) -> dict[str, torch.Tensor]:
+        tiles: list[torch.Tensor] = []
+        prompts: list[str] = []
+        used_indices: set[int] = set()
+        for requested_index in self._mosaic_indices(idx):
+            actual_index, tile, prompt = self._conditioned_sample_with_policy(requested_index, used_indices)
+            used_indices.add(actual_index)
+            tiles.append(tile)
+            prompts.append(prompt)
+
+        top = torch.cat((tiles[0], tiles[1]), dim=2)
+        bottom = torch.cat((tiles[2], tiles[3]), dim=2)
+        image = torch.cat((top, bottom), dim=1)
+        if tuple(image.shape[-2:]) != (self.image_size, self.image_size):
+            raise RuntimeError(f"Mosaic has unexpected shape {tuple(image.shape)}.")
+        if self.tokenizer is None:
+            raise RuntimeError("Mosaic tokenizer was not initialized.")
+        token_ids, token_mask = self.tokenizer.encode_prompts(prompts)
+        return {
+            "images": image,
+            "token_ids": token_ids,
+            "token_mask": token_mask,
+        }
+
     def __getitem__(self, idx: int):
         if len(self) == 0:
             raise RuntimeError(f"No images found in {self.root}. Run fractal_generator.py first.")
+
+        if self.sample_mode == "mosaic_2x2":
+            return self._mosaic_sample(idx)
 
         if self.bad_sample_policy == "raise":
             return self._transform_sample(idx)

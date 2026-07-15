@@ -18,6 +18,7 @@ from src.diffusion_toybox.config.loader import (
     save_named_config,
 )
 from src.diffusion_toybox.config.schema import get_config_schema
+from src.diffusion_toybox.models.transunet.conditioning import BytePromptTokenizer
 from src.diffusion_toybox.web.contracts import (
     ArtifactKind,
     ConfigRequest,
@@ -25,6 +26,7 @@ from src.diffusion_toybox.web.contracts import (
     ControlCommandType,
     RunEventResponse,
     RunRecordResponse,
+    SampleRequest,
     SaveConfigRequest,
     SavedConfigResponse,
 )
@@ -127,9 +129,26 @@ def stop_run(run_id: str, run_manager: RunManager = Depends(get_run_manager)) ->
 
 
 @router.post("/api/runs/{run_id}/sample", response_model=RunRecordResponse)
-def sample_run(run_id: str, run_manager: RunManager = Depends(get_run_manager)) -> RunRecordResponse:
+def sample_run(
+    run_id: str,
+    payload: SampleRequest,
+    run_manager: RunManager = Depends(get_run_manager),
+) -> RunRecordResponse:
     try:
-        record = run_manager.queue_control(run_id, ControlCommandType.SAMPLE)
+        current = run_manager.get(run_id)
+        if current is None:
+            raise HTTPException(status_code=404, detail="Run not found.")
+        conditioning = current.config.get("conditioning")
+        if not isinstance(conditioning, dict) or not conditioning.get("enabled", False):
+            raise HTTPException(status_code=400, detail="Run does not have text conditioning enabled.")
+        max_length = int(conditioning.get("max_prompt_bytes", 96))
+        tokenizer = BytePromptTokenizer(max_length)
+        tokenizer.encode_prompts(payload.prompts)
+        record = run_manager.queue_control(
+            run_id,
+            ControlCommandType.SAMPLE,
+            payload.model_dump(mode="json"),
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if record is None:

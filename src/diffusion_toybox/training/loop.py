@@ -18,6 +18,7 @@ from tqdm.auto import tqdm
 from src.diffusion_toybox.config import TrainConfig, save_train_config
 from src.diffusion_toybox.diffusion.checkpoint import load_checkpoint, save_checkpoint
 from src.diffusion_toybox.diffusion.trainer import EDMTrainer
+from src.diffusion_toybox.models.transunet.conditioning import BytePromptTokenizer
 from src.diffusion_toybox.training.events import (
     JsonlEventSink,
     RunningAverages,
@@ -288,21 +289,47 @@ def sample_and_save(
     samples_dir: Path,
     *,
     command_id: str | None = None,
+    prompts: list[str] | tuple[str, str, str, str] | None = None,
+    guidance_scale: float | None = None,
 ) -> Path:
     samples_dir.mkdir(parents=True, exist_ok=True)
     generator = make_generator(config.runtime.sample_seed, trainer.device)
     image_size = config.image_size_square
+    token_ids = None
+    token_mask = None
+    normalized_prompts = None
+    if prompts is not None:
+        tokenizer = BytePromptTokenizer(config.conditioning.max_prompt_bytes)
+        prompt_ids, prompt_mask = tokenizer.encode_prompts(prompts)
+        token_ids = prompt_ids.unsqueeze(0).expand(config.outputs.sample_batch_size, -1, -1).contiguous()
+        token_mask = prompt_mask.unsqueeze(0).expand(config.outputs.sample_batch_size, -1, -1).contiguous()
+        normalized_prompts = list(prompts)
     samples = trainer.sample(
         (config.outputs.sample_batch_size, 3, image_size, image_size),
         use_ema=config.outputs.sample_use_ema,
         generator=generator,
         clamp=True,
+        token_ids=token_ids,
+        token_mask=token_mask,
+        guidance_scale=guidance_scale,
     )
     images = (samples.float().cpu() + 1.0) * 0.5
     images = images.clamp(0.0, 1.0)
     suffix = f"_{safe_command_id(command_id)}" if command_id else ""
     path = samples_dir / f"sample_step_{step:08d}{suffix}.png"
     save_image(images, path, nrow=min(config.outputs.sample_nrow, config.outputs.sample_batch_size))
+    if normalized_prompts is not None:
+        sidecar = {
+            "prompts": normalized_prompts,
+            "slot_order": ["top_left", "top_right", "bottom_left", "bottom_right"],
+            "guidance_scale": config.conditioning.guidance_scale if guidance_scale is None else guidance_scale,
+            "seed": config.runtime.sample_seed,
+            "step": step,
+        }
+        path.with_suffix(".json").write_text(
+            json.dumps(sidecar, ensure_ascii=False, indent=2, sort_keys=True),
+            encoding="utf-8",
+        )
     return path
 
 
@@ -454,14 +481,29 @@ class TrainingEngine:
     def _handle_control_commands(self, step: int) -> None:
         for command in self.control_queue.read_new():
             if command.command_type == ControlCommandType.SAMPLE:
+                payload = command.raw.get("payload")
+                payload = payload if isinstance(payload, dict) else {}
+                prompts = payload.get("prompts")
+                guidance_scale = payload.get("guidance_scale")
+                sample_kwargs: dict[str, Any] = {"command_id": command.command_id}
+                if isinstance(prompts, list):
+                    sample_kwargs["prompts"] = prompts
+                if isinstance(guidance_scale, (int, float)) and not isinstance(guidance_scale, bool):
+                    sample_kwargs["guidance_scale"] = float(guidance_scale)
                 path = sample_and_save(
                     self.components.trainer,
                     self.config,
                     step,
                     self.workspace.samples_dir,
-                    command_id=command.command_id,
+                    **sample_kwargs,
                 )
-                self.events.emit("sample", {"path": str(path), "manual": True, "command_id": command.command_id}, step=step)
+                event_payload = {
+                    "path": str(path),
+                    "manual": True,
+                    "command_id": command.command_id,
+                    **payload,
+                }
+                self.events.emit("sample", event_payload, step=step)
             elif command.command_type == ControlCommandType.CHECKPOINT:
                 latest_path, step_path = self._save_checkpoint(step, command_id=command.command_id)
                 self.events.emit(

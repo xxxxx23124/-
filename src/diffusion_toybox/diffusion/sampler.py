@@ -49,6 +49,9 @@ def sample_edm(
     latents: torch.Tensor | None = None,
     clamp: bool = False,
     num_steps: int | None = None,
+    token_ids: torch.Tensor | None = None,
+    token_mask: torch.Tensor | None = None,
+    guidance_scale: float | None = None,
 ) -> torch.Tensor:
     precond_model = as_edm_precond(model)
     config = config or (precond_model.config if precond_model is not None else EDMConfig())
@@ -64,6 +67,29 @@ def sample_edm(
     raw = raw_model(denoiser)
     device = torch.device(device) if device is not None else next(raw.parameters()).device
     dtype = torch.float32
+    guidance_scale = config.guidance_scale if guidance_scale is None else float(guidance_scale)
+    if guidance_scale < 0:
+        raise ValueError("guidance_scale must be non-negative.")
+    if (token_ids is None and token_mask is not None) or (token_ids is not None and token_mask is None):
+        raise ValueError("token_ids and token_mask must be provided together.")
+    if token_ids is not None and token_mask is not None:
+        if token_ids.shape != token_mask.shape or token_ids.ndim != 3:
+            raise ValueError("token_ids and token_mask must have matching [B, 4, L] shapes.")
+        if token_ids.shape[0] != shape[0]:
+            raise ValueError("Condition batch size must match sample batch size.")
+        token_ids = token_ids.to(device=device, dtype=torch.long)
+        token_mask = token_mask.to(device=device, dtype=torch.bool)
+
+    def denoise(input_images: torch.Tensor, sigma_batch: torch.Tensor) -> torch.Tensor:
+        if token_ids is None or token_mask is None:
+            return denoiser(input_images, sigma_batch)
+        if guidance_scale == 0:
+            return denoiser(input_images, sigma_batch, token_ids, torch.zeros_like(token_mask))
+        conditioned = denoiser(input_images, sigma_batch, token_ids, token_mask)
+        if guidance_scale == 1:
+            return conditioned
+        unconditioned = denoiser(input_images, sigma_batch, token_ids, torch.zeros_like(token_mask))
+        return unconditioned + guidance_scale * (conditioned - unconditioned)
 
     was_training = raw.training
     previous_router_enabled = get_router_auxiliary_loss_enabled(denoiser)
@@ -97,7 +123,7 @@ def sample_edm(
                 x_hat = x_hat + eps * noise_scale
 
             sigma_hat_batch = sigma_hat.expand(batch_size)
-            denoised = denoiser(x_hat, sigma_hat_batch)
+            denoised = denoise(x_hat, sigma_hat_batch)
             if not torch.is_tensor(denoised):
                 raise TypeError("denoiser output must be a Tensor.")
             ensure_same_shape("denoiser output", denoised, x_hat, expected_name="x_hat")
@@ -107,7 +133,7 @@ def sample_edm(
 
             if sigma_next > 0:
                 sigma_next_batch = sigma_next.expand(batch_size)
-                denoised_next = denoiser(x_euler, sigma_next_batch)
+                denoised_next = denoise(x_euler, sigma_next_batch)
                 if not torch.is_tensor(denoised_next):
                     raise TypeError("denoiser output must be a Tensor.")
                 ensure_same_shape(

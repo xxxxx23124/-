@@ -21,11 +21,15 @@ class ConfigTests(unittest.TestCase):
         restored = TrainConfig.from_mapping(payload)
         self.assertEqual(restored.effective_batch_size, config.effective_batch_size)
         self.assertEqual(restored.effective_batch_size, 128)
-        self.assertEqual(payload["data"]["batch_size"], 8)
+        self.assertEqual(payload["data"]["batch_size"], 4)
+        self.assertEqual(payload["data"]["gradient_accumulation_steps"], 32)
+        self.assertEqual(payload["data"]["sample_mode"], "mosaic_2x2")
         self.assertEqual(payload["data"]["image_size"], 128)
         self.assertEqual(payload["data"]["bad_sample_policy"], "raise")
         self.assertEqual(payload["data"]["max_bad_sample_retries"], 8)
         self.assertIs(payload["edm"]["use_router_auxiliary_loss"], True)
+        self.assertIs(payload["conditioning"]["enabled"], True)
+        self.assertEqual(payload["conditioning"]["guidance_scale"], 3.0)
         self.assertIs(payload["runtime"]["compile_fallback_to_eager"], False)
         self.assertEqual(payload["outputs"]["checkpoint_every"], 1000)
         self.assertEqual(payload["outputs"]["checkpoint_keep_last"], 3)
@@ -81,6 +85,8 @@ class ConfigTests(unittest.TestCase):
         assert isinstance(edm_config.torch_compile, TorchCompileConfig)
         self.assertEqual(edm_config.noise_conditioning, config.edm.noise_conditioning)
         self.assertEqual(edm_config.gradient_accumulation_steps, config.data.gradient_accumulation_steps)
+        self.assertEqual(edm_config.condition_dropout, config.conditioning.condition_dropout)
+        self.assertEqual(edm_config.guidance_scale, config.conditioning.guidance_scale)
         self.assertEqual(edm_config.torch_compile.fallback_to_eager, config.runtime.compile_fallback_to_eager)
 
     def test_schema_is_grouped_from_pydantic_models(self) -> None:
@@ -88,6 +94,7 @@ class ConfigTests(unittest.TestCase):
         group_keys = [group["key"] for group in schema["groups"]]
         self.assertIn("paths", group_keys)
         self.assertIn("edm", group_keys)
+        self.assertIn("conditioning", group_keys)
         data_group = next(group for group in schema["groups"] if group["key"] == "data")
         field_keys = [field["key"] for field in data_group["fields"]]
         self.assertIn("batch_size", field_keys)
@@ -103,7 +110,9 @@ class ConfigTests(unittest.TestCase):
     def test_default_model_is_near_target_parameter_count(self) -> None:
         model = create_model(default_train_config())
         total = count_model_parameters(model)["total"]
-        self.assertEqual(total, 173_002_064)
+        self.assertEqual(total, 99_202_128)
+        self.assertGreaterEqual(total, 95_000_000)
+        self.assertLessEqual(total, 105_000_000)
 
 
 if __name__ == "__main__":

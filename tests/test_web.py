@@ -11,19 +11,33 @@ from typing import Any, cast
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
 from src.diffusion_toybox.config import default_train_config
 from src.diffusion_toybox.web.app import app
-from src.diffusion_toybox.web.contracts import RunStatus
+from src.diffusion_toybox.web.contracts import RunStatus, SampleRequest
 from src.diffusion_toybox.web.runs import RunManager, RunRecord, RunStore
 
 
 class WebTests(unittest.TestCase):
+    def test_sample_request_requires_four_nonempty_prompts(self) -> None:
+        request = SampleRequest(
+            prompts=("fern", "leaf", "grass", "fan"),
+            guidance_scale=3.0,
+        )
+        self.assertEqual(len(request.prompts), 4)
+        with self.assertRaises(ValidationError):
+            SampleRequest.model_validate({"prompts": ["fern", "leaf", "grass"]})
+        with self.assertRaises(ValidationError):
+            SampleRequest.model_validate({"prompts": ["fern", "", "grass", "fan"]})
+
     def test_config_api_returns_default_config(self) -> None:
         client = TestClient(app)
         response = client.get("/api/configs/default")
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()["data"]["batch_size"], 8)
+        self.assertEqual(response.json()["data"]["batch_size"], 4)
+        self.assertEqual(response.json()["data"]["sample_mode"], "mosaic_2x2")
+        self.assertIs(response.json()["conditioning"]["enabled"], True)
         self.assertIs(response.json()["edm"]["use_router_auxiliary_loss"], True)
 
     def test_config_schema_uses_yaml_defaults(self) -> None:
@@ -96,11 +110,17 @@ class WebTests(unittest.TestCase):
             )
             store.upsert(record)
 
-            updated = manager.queue_control("run_1", "sample")
+            updated = manager.queue_control(
+                "run_1",
+                "sample",
+                {"prompts": ["fern", "leaf", "grass", "fan"], "guidance_scale": 3.0},
+            )
 
             self.assertIsNotNone(updated)
             command_text = (output_dir / "control.jsonl").read_text(encoding="utf-8")
             self.assertIn('"type": "sample"', command_text)
+            self.assertIn('"guidance_scale": 3.0', command_text)
+            self.assertIn('"fern"', command_text)
             event_text = (output_dir / "events.jsonl").read_text(encoding="utf-8")
             self.assertIn('"type": "control"', event_text)
             del updated

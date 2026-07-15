@@ -1,5 +1,6 @@
+import { useState } from "react";
 import { Camera, FileText, Gauge, ImageIcon, RotateCcw, Save, Square } from "lucide-react";
-import type { MetricRecord, RunEvent, RunRecord } from "../types";
+import type { MetricRecord, RunEvent, RunRecord, SampleRequest } from "../types";
 import { formatBytes, formatTime } from "../utils/format";
 import { MetricChart } from "./MetricChart";
 import { StatusPill } from "./StatusPill";
@@ -99,7 +100,7 @@ export function RunDetail({
   events: RunEvent[];
   metrics: MetricRecord[];
   onStop: () => void;
-  onSample: () => void;
+  onSample: (request: SampleRequest) => void;
   onCheckpoint: () => void;
   onResume: () => void;
   busy: {
@@ -110,6 +111,9 @@ export function RunDetail({
   };
   mode?: "summary" | "artifacts";
 }) {
+  const [prompts, setPrompts] = useState<[string, string, string, string]>(["", "", "", ""]);
+  const [guidanceScale, setGuidanceScale] = useState(3);
+
   if (!run) {
     return (
       <section className="panel run-detail">
@@ -123,6 +127,11 @@ export function RunDetail({
   const isRunning = run.status === "running";
   const isActive = run.status === "running" || run.status === "stopping";
   const canResume = ["stopped", "failed", "interrupted", "finished"].includes(run.status) && run.artifacts.checkpoints.length > 0;
+  const canSample = isRunning && prompts.every((prompt) => prompt.trim().length > 0) && Number.isFinite(guidanceScale) && guidanceScale >= 0;
+
+  function updatePrompt(index: number, value: string) {
+    setPrompts((current) => current.map((prompt, promptIndex) => (promptIndex === index ? value : prompt)) as [string, string, string, string]);
+  }
 
   return (
     <section className="panel run-detail">
@@ -135,7 +144,12 @@ export function RunDetail({
           </div>
         </div>
         <div className="run-actions">
-          <ToolbarButton title="采样" onClick={onSample} disabled={!isRunning} busy={busy.sampling}>
+          <ToolbarButton
+            title="按四格短语采样"
+            onClick={() => onSample({ prompts, guidance_scale: guidanceScale })}
+            disabled={!canSample}
+            busy={busy.sampling}
+          >
             <Camera size={17} />
           </ToolbarButton>
           <ToolbarButton title="保存 checkpoint" onClick={onCheckpoint} disabled={!isRunning} busy={busy.checkpointing}>
@@ -179,6 +193,31 @@ export function RunDetail({
           <h3>
             <ImageIcon size={16} /> Sample
           </h3>
+          <div className="sample-prompt-grid">
+            {["左上", "右上", "左下", "右下"].map((label, index) => (
+              <label key={label}>
+                <span>{label}</span>
+                <textarea
+                  value={prompts[index]}
+                  placeholder="style: asymmetric sprig; category: compound; palette: blue green"
+                  onChange={(event) => updatePrompt(index, event.currentTarget.value)}
+                  disabled={!isRunning}
+                />
+              </label>
+            ))}
+          </div>
+          <label className="guidance-field">
+            <span>CFG Guidance</span>
+            <input
+              type="number"
+              min="0"
+              max="20"
+              step="0.1"
+              value={guidanceScale}
+              onChange={(event) => setGuidanceScale(event.currentTarget.valueAsNumber)}
+              disabled={!isRunning}
+            />
+          </label>
           <div className="sample-frame">{latestSampleSrc ? <img alt="Latest sample" src={latestSampleSrc} /> : <span>暂无 sample</span>}</div>
         </section>
 

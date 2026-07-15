@@ -44,6 +44,10 @@ class DataConfig(ConfigBase):
     total_steps: int = Field(200_000, ge=1, description="Number of optimizer steps to run.")
     batch_size: int = Field(16, ge=1, description="Images per micro-batch.")
     gradient_accumulation_steps: int = Field(8, ge=1, description="Micro-batches per optimizer step.")
+    sample_mode: Literal["single", "mosaic_2x2"] = Field(
+        "mosaic_2x2",
+        description="Return one image or a conditioned 2x2 mosaic assembled from four samples.",
+    )
     num_workers: int = Field(4, ge=0, description="DataLoader worker count.")
     pin_memory: bool = Field(True, description="Use pinned host memory when training on CUDA.")
     prefetch_factor: int = Field(2, ge=1, description="Prefetched batches per worker.")
@@ -198,6 +202,23 @@ class ModelConfig(ConfigBase):
         return self
 
 
+class ConditioningConfig(ConfigBase):
+    enabled: bool = Field(True, description="Enable four-slot metadata text conditioning.")
+    max_prompt_bytes: int = Field(96, ge=4, description="Maximum UTF-8 bytes per tile prompt, including markers.")
+    text_dim: int = Field(256, ge=1, description="Text token and slot-context width.")
+    text_layers: int = Field(2, ge=1, description="Shared per-prompt Transformer layer count.")
+    text_heads: int = Field(8, ge=1, description="Text Transformer attention head count.")
+    text_ffn_mult: float = Field(4.0, gt=0, description="Text Transformer SwiGLU expansion ratio.")
+    condition_dropout: float = Field(0.1, ge=0.0, le=1.0, description="Whole-sample condition dropout for CFG training.")
+    guidance_scale: float = Field(3.0, ge=0.0, description="Default classifier-free guidance scale for sampling.")
+
+    @model_validator(mode="after")
+    def _validate_attention_width(self) -> ConditioningConfig:
+        if self.text_dim % self.text_heads != 0:
+            raise ValueError("text_dim must be divisible by text_heads.")
+        return self
+
+
 class RuntimeConfig(ConfigBase):
     allow_tf32: bool = True
     channels_last: bool = True
@@ -276,6 +297,10 @@ def _default_model_config() -> ModelConfig:
     return ModelConfig.model_validate({})
 
 
+def _default_conditioning_config() -> ConditioningConfig:
+    return ConditioningConfig.model_validate({})
+
+
 def _default_runtime_config() -> RuntimeConfig:
     return RuntimeConfig.model_validate({})
 
@@ -290,6 +315,7 @@ class TrainConfig(ConfigBase):
     optimizer: OptimizerConfig = Field(default_factory=_default_optimizer_config)
     edm: EDMSettings = Field(default_factory=_default_edm_settings)
     model: ModelConfig = Field(default_factory=_default_model_config)
+    conditioning: ConditioningConfig = Field(default_factory=_default_conditioning_config)
     runtime: RuntimeConfig = Field(default_factory=_default_runtime_config)
     outputs: OutputsConfig = Field(default_factory=_default_outputs_config)
 
@@ -297,6 +323,12 @@ class TrainConfig(ConfigBase):
     def _validate_paths(self) -> TrainConfig:
         if self.paths.resume and self.paths.init_from:
             raise ValueError("Use either resume or init_from, not both.")
+        if self.conditioning.enabled and self.data.sample_mode != "mosaic_2x2":
+            raise ValueError("conditioning.enabled requires data.sample_mode='mosaic_2x2'.")
+        if not self.conditioning.enabled and self.data.sample_mode == "mosaic_2x2":
+            raise ValueError("data.sample_mode='mosaic_2x2' requires conditioning.enabled.")
+        if self.data.sample_mode == "mosaic_2x2" and self.image_size_square % 2 != 0:
+            raise ValueError("mosaic_2x2 requires an even square image_size.")
         return self
 
     @property
@@ -409,6 +441,7 @@ def train_config_schema() -> dict[str, Any]:
         ("optimizer", "优化器和学习率"),
         ("edm", "EDM 噪声和采样"),
         ("model", "模型结构"),
+        ("conditioning", "文字条件"),
         ("runtime", "运行时"),
         ("outputs", "日志和手动采样"),
     ):

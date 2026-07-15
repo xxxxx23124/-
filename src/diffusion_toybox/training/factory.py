@@ -51,6 +51,8 @@ def create_dataloader(config: TrainConfig, device: torch.device) -> DataLoader:
     dataset = FractalDataset(
         root=config.paths.data_root,
         image_size=config.image_size_square,
+        sample_mode=config.data.sample_mode,
+        max_prompt_bytes=config.conditioning.max_prompt_bytes,
         random_horizontal_flip=config.data.random_horizontal_flip,
         random_geometric_augment=config.data.random_geometric_augment,
         bad_sample_policy=config.data.bad_sample_policy,
@@ -83,6 +85,16 @@ def create_model(config: TrainConfig) -> DiffusionTransUNet:
     model_values = config.model.model_dump()
     model_values["image_size"] = config.data.image_size
     model_values["collect_router_auxiliary_loss"] = config.edm.use_router_auxiliary_loss
+    model_values.update(
+        {
+            "conditioning_enabled": config.conditioning.enabled,
+            "text_max_length": config.conditioning.max_prompt_bytes,
+            "text_dim": config.conditioning.text_dim,
+            "text_layers": config.conditioning.text_layers,
+            "text_heads": config.conditioning.text_heads,
+            "text_ffn_mult": config.conditioning.text_ffn_mult,
+        }
+    )
     valid_names = {field.name for field in fields(TransUNetConfig)}
     overrides = {key: value for key, value in model_values.items() if key in valid_names}
     return DiffusionTransUNet(config=TransUNetConfig(**overrides))
@@ -149,6 +161,8 @@ def create_edm_config(config: TrainConfig) -> EDMConfig:
         allow_tf32=config.runtime.allow_tf32,
         image_key=config.edm.image_key,
         non_blocking_to_device=config.edm.non_blocking_to_device,
+        condition_dropout=config.conditioning.condition_dropout,
+        guidance_scale=config.conditioning.guidance_scale,
         torch_compile=TorchCompileConfig(
             enabled=config.runtime.torch_compile,
             backend=config.runtime.compile_backend,

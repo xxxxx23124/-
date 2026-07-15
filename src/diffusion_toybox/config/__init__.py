@@ -10,6 +10,7 @@ from src.diffusion_toybox.config.loader import (
     write_yaml,
 )
 from src.diffusion_toybox.config.models import (
+    ConditioningConfig,
     DataConfig,
     EDMSettings,
     ModelConfig,
@@ -27,6 +28,7 @@ from src.diffusion_toybox.config.schema import get_config_schema
 __all__ = [
     "DEFAULT_TRAIN_CONFIG_PATH",
     "SAVED_CONFIG_DIR",
+    "ConditioningConfig",
     "DataConfig",
     "EDMSettings",
     "ModelConfig",

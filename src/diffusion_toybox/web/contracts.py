@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 from enum import Enum
-from typing import Any
+from typing import Any, cast
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class ContractModel(BaseModel):
@@ -55,6 +55,19 @@ class ConfigValidationResponse(ContractModel):
     config: dict[str, Any]
 
 
+class SampleRequest(ContractModel):
+    prompts: tuple[str, str, str, str]
+    guidance_scale: float = Field(3.0, ge=0.0, le=20.0)
+
+    @field_validator("prompts")
+    @classmethod
+    def _validate_prompts(cls, value: tuple[str, str, str, str]) -> tuple[str, str, str, str]:
+        normalized = tuple(prompt.strip() for prompt in value)
+        if any(not prompt for prompt in normalized):
+            raise ValueError("All four prompts must be non-empty.")
+        return cast(tuple[str, str, str, str], normalized)
+
+
 class SavedConfigResponse(ContractModel):
     name: str
     path: str
@@ -98,3 +111,4 @@ class ControlCommandRecord(ContractModel):
     id: str
     time: float
     type: ControlCommandType
+    payload: dict[str, Any] = Field(default_factory=dict)

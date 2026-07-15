@@ -72,6 +72,24 @@ class IdentityDenoiser(torch.nn.Module):
         return x * self.weight
 
 
+class ConditionalRecordingDenoiser(torch.nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.ones(()))
+        self.seen_masks: list[torch.Tensor] = []
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        sigma: torch.Tensor,
+        token_ids: torch.Tensor,
+        token_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        self.seen_masks.append(token_mask.detach().clone())
+        conditioned = token_mask.any(dim=(1, 2)).to(dtype=x.dtype).view(-1, 1, 1, 1)
+        return torch.ones_like(x) * conditioned * self.weight
+
+
 class EDMTests(unittest.TestCase):
     def test_config_rejects_invalid_churn_settings_on_construction(self) -> None:
         with self.assertRaisesRegex(ValueError, "s_churn"):
@@ -279,6 +297,41 @@ class EDMTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "denoiser output shape"):
             sample_edm(WrongShapeDenoiser(), shape, config, device="cpu")
+
+    def test_cfg_uses_sequential_conditioned_and_unconditioned_calls(self) -> None:
+        config = EDMConfig(num_steps=1, torch_compile=TorchCompileConfig(enabled=False))
+        shape: tuple[int, int, int, int] = (1, 3, 2, 2)
+        token_ids = torch.ones(1, 4, 8, dtype=torch.long)
+        token_mask = torch.ones_like(token_ids, dtype=torch.bool)
+
+        scale_one_model = ConditionalRecordingDenoiser()
+        sample_edm(
+            scale_one_model,
+            shape,
+            config,
+            device="cpu",
+            latents=torch.zeros(shape),
+            token_ids=token_ids,
+            token_mask=token_mask,
+            guidance_scale=1.0,
+        )
+        self.assertEqual(len(scale_one_model.seen_masks), 1)
+        self.assertTrue(scale_one_model.seen_masks[0].all())
+
+        guided_model = ConditionalRecordingDenoiser()
+        sample_edm(
+            guided_model,
+            shape,
+            config,
+            device="cpu",
+            latents=torch.zeros(shape),
+            token_ids=token_ids,
+            token_mask=token_mask,
+            guidance_scale=3.0,
+        )
+        self.assertEqual(len(guided_model.seen_masks), 2)
+        self.assertTrue(guided_model.seen_masks[0].all())
+        self.assertFalse(guided_model.seen_masks[1].any())
 
     def test_checkpoint_roundtrip(self) -> None:
         model = TinyDenoiser()

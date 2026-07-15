@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { client } from "../api";
-import type { ConfigSchema, MetricRecord, RunEvent, RunRecord, TrainConfig } from "../types";
+import type { ConfigSchema, MetricRecord, RunEvent, RunRecord, SampleRequest, TrainConfig } from "../types";
 import { errorMessage, validationMap } from "../utils/errors";
 
 type BusyState = {
@@ -177,11 +177,11 @@ export function useExperimentPanel() {
     }
   }
 
-  async function sampleRun() {
+  async function sampleRun(request: SampleRequest) {
     if (!selectedRun) return;
     setBusy((state) => ({ ...state, sampling: true }));
     try {
-      const result = await client.sampleRun(selectedRun.run_id);
+      const result = await client.sampleRun(selectedRun.run_id, request);
       await refreshRuns(result.run_id);
       setMessage("已请求采样");
     } catch (error) {

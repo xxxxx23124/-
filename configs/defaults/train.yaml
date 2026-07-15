@@ -8,8 +8,9 @@ paths:
 data:
   image_size: 128
   total_steps: 200000
-  batch_size: 8
-  gradient_accumulation_steps: 16
+  batch_size: 4
+  gradient_accumulation_steps: 32
+  sample_mode: mosaic_2x2
   num_workers: 4
   pin_memory: true
   prefetch_factor: 2
@@ -67,9 +68,9 @@ model:
   decoder_blocks: [5, 3, 2]
   decoder_channels: [224, 128, 64]
   bottleneck_channels: 512
-  bottleneck_inner_channels: 768
-  bottleneck_layers: 8
-  bottleneck_heads: 12
+  bottleneck_inner_channels: 576
+  bottleneck_layers: 4
+  bottleneck_heads: 9
   bottleneck_ffn_mult: 4.0
   stage_transformer_blocks: 1
   stage_transformer_ffn_mult: 2.0
@@ -85,6 +86,16 @@ model:
   router_entropy_weight: 0.0
   sigma_cond_conv_roles: [dual_path_spatial, bottleneck_proj, final]
   gradient_checkpointing: true
+
+conditioning:
+  enabled: true
+  max_prompt_bytes: 96
+  text_dim: 256
+  text_layers: 2
+  text_heads: 8
+  text_ffn_mult: 4.0
+  condition_dropout: 0.1
+  guidance_scale: 3.0
 
 runtime:
   allow_tf32: true

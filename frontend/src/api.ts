@@ -1,4 +1,4 @@
-import type { Artifact, ConfigSchema, ConfigValue, MetricRecord, RunEvent, RunRecord, RunStatus, SchemaField, TrainConfig } from "./types";
+import type { Artifact, ConfigSchema, ConfigValue, MetricRecord, RunEvent, RunRecord, RunStatus, SampleRequest, SchemaField, TrainConfig } from "./types";
 
 export class ApiError extends Error {
   status: number;
@@ -17,7 +17,7 @@ export class ApiContractError extends Error {
   }
 }
 
-const CONFIG_GROUPS = ["paths", "data", "optimizer", "edm", "model", "runtime", "outputs"] as const;
+const CONFIG_GROUPS = ["paths", "data", "optimizer", "edm", "model", "conditioning", "runtime", "outputs"] as const;
 const FIELD_TYPES = ["string", "number", "integer", "boolean", "list"] as const;
 const RUN_STATUSES = ["running", "stopping", "stopped", "finished", "failed", "interrupted", "orphaned"] as const;
 const ARTIFACT_KINDS = ["samples", "checkpoints"] as const;
@@ -245,9 +245,10 @@ export const client = {
     api(`/api/runs/${encodeURIComponent(runId)}/stop`, decodeRunRecord, {
       method: "POST",
     }),
-  sampleRun: (runId: string) =>
+  sampleRun: (runId: string, request: SampleRequest) =>
     api(`/api/runs/${encodeURIComponent(runId)}/sample`, decodeRunRecord, {
       method: "POST",
+      body: JSON.stringify(request),
     }),
   checkpointRun: (runId: string) =>
     api(`/api/runs/${encodeURIComponent(runId)}/checkpoint`, decodeRunRecord, {

@@ -46,6 +46,7 @@ def tiny_transunet_config(*, collect_router_auxiliary_loss: bool = False) -> Tra
         decoder_attn_heads=3,
         collect_router_auxiliary_loss=collect_router_auxiliary_loss,
         sigma_cond_conv_roles=("dual_path_spatial", "bottleneck_proj", "final"),
+        conditioning_enabled=False,
     )
 
 
@@ -72,6 +73,8 @@ class TransUNetTests(unittest.TestCase):
                 self.assertIsNone(module.bias)
             if isinstance(module, SigmaCondConv2d):
                 self.assertIsNone(module.bias)
+        self.assertFalse([name for name, _ in model.named_parameters() if name.endswith("bias")])
+        self.assertFalse(any(isinstance(module, torch.nn.LayerNorm) for module in model.modules()))
 
     def test_zero_input_has_no_default_image_output(self) -> None:
         model = DiffusionTransUNet(config=tiny_transunet_config())

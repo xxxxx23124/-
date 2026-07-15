@@ -348,10 +348,19 @@ def append_event(path: Path, event_type: str, payload: Mapping[str, Any] | None 
         f.write(json.dumps(record, ensure_ascii=True, sort_keys=True) + "\n")
 
 
-def append_control_command(path: Path, command_type: str | ControlCommandType) -> ControlCommandRecord:
+def append_control_command(
+    path: Path,
+    command_type: str | ControlCommandType,
+    payload: Mapping[str, Any] | None = None,
+) -> ControlCommandRecord:
     command_type = ControlCommandType(command_type)
     path.parent.mkdir(parents=True, exist_ok=True)
-    command = ControlCommandRecord(id=uuid.uuid4().hex[:12], time=time.time(), type=command_type)
+    command = ControlCommandRecord(
+        id=uuid.uuid4().hex[:12],
+        time=time.time(),
+        type=command_type,
+        payload=dict(payload or {}),
+    )
     with path.open("a", encoding="utf-8") as f:
         f.write(json.dumps(command.model_dump(mode="json"), ensure_ascii=True, sort_keys=True) + "\n")
     return command
@@ -545,21 +554,26 @@ class RunManager:
         updated = self.store.get(run_id)
         return self.refresh(updated or record)
 
-    def queue_control(self, run_id: str, command_type: str | ControlCommandType) -> RunRecord | None:
+    def queue_control(
+        self,
+        run_id: str,
+        command_type: str | ControlCommandType,
+        payload: Mapping[str, Any] | None = None,
+    ) -> RunRecord | None:
         command_type = ControlCommandType(command_type)
         record = self.get(run_id)
         if record is None:
             return None
         if record.status != RunStatus.RUNNING:
             raise ValueError("Run must be running to accept control commands.")
-        command = append_control_command(self._control_path(record.output_dir), command_type)
+        command = append_control_command(self._control_path(record.output_dir), command_type, payload)
         latest_metrics = latest_jsonl_record(record.output_dir / "metrics.jsonl")
         step = latest_metrics.get("step") if isinstance(latest_metrics, dict) else None
         step = step if isinstance(step, int) else None
         append_event(
             record.event_path,
             "control",
-            {"command": command_type.value, "command_id": command.id},
+            {"command": command_type.value, "command_id": command.id, **command.payload},
             step=step,
         )
         return self.get(run_id)

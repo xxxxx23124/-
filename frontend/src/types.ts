@@ -6,6 +6,7 @@ export type TrainConfig = {
   optimizer: Record<string, ConfigValue>;
   edm: Record<string, ConfigValue>;
   model: Record<string, ConfigValue>;
+  conditioning: Record<string, ConfigValue>;
   runtime: Record<string, ConfigValue>;
   outputs: Record<string, ConfigValue>;
 };
@@ -75,4 +76,9 @@ export type RunEvent = {
   type: string;
   step?: number;
   payload: Record<string, ConfigValue>;
+};
+
+export type SampleRequest = {
+  prompts: [string, string, string, string];
+  guidance_scale: number;
 };

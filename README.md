@@ -1,12 +1,13 @@
 # DiffusionToybox
 
-DiffusionToybox 是一个面向分形叶子图像的 EDM 扩散模型训练和本地实验面板。现在的结构分成三层：清晰拆分的训练/EDM 核心、FastAPI 后端、Vite React + TypeScript 前端。
+DiffusionToybox 是一个面向分形叶子四宫格图像的文字条件 EDM 扩散模型训练和本地实验面板。每个 128×128 样本由四张 64×64 子图组成，四条短语依次控制左上、右上、左下、右下。
 
 ## 项目结构
 
 - `configs/defaults/train.yaml`：默认训练配置。
 - `src/diffusion_toybox/config/`：Pydantic 训练配置、YAML I/O 和 UI schema。
 - `src/diffusion_toybox/diffusion/`：EDM 配置、preconditioning、loss、sampler、EMA、compile、checkpoint、trainer。
+- `src/diffusion_toybox/models/transunet/`：无 bias TransUNet、文字编码、注意力与阶段组件。
 - `src/diffusion_toybox/training/`：数据/模型/优化器工厂、训练 engine、结构化事件。
 - `src/diffusion_toybox/web/`：FastAPI API、SQLite run store、静态前端托管。
 - `frontend/`：React 实验面板源码。
@@ -64,6 +65,7 @@ python main.py write-default-config configs/defaults/train.yaml
 - 配置编辑、校验、保存和加载。
 - 启动/停止训练子进程。
 - metrics 曲线、日志尾部、最新 sample 预览。
+- 训练中 run 的四格文字条件采样和 CFG guidance。
 - samples/checkpoints 产物入口。
 
 后端把 run 索引写入 `runs/experiments.sqlite3`，大文件仍保存在每个 run 的输出目录。后端重启后会从 SQLite 和文件系统恢复历史；如果重启前有运行中的进程，会标记为 `unknown` 或 `interrupted`。
@@ -88,7 +90,9 @@ python ../main.py web
 
 ## 训练输出
 
-默认 `configs/defaults/train.yaml` 构建的模型约为 173M 参数（当前精确值为 173,002,064）。这是面向 Docker/CUDA 训练的默认规模；如果在本机 CPU 或小显存 GPU 上做 smoke test，建议使用更小的临时配置。
+默认 `configs/defaults/train.yaml` 构建的模型为 99,202,128 参数。模型和文字 Transformer 的 Linear、Conv、Attention、MLP 与归一化均不包含可学习 bias。默认使用 FP32、batch 4、梯度累积 32；在 16GB RTX 4090 Laptop 上完成一次含 AdamW step 的 smoke test 时，峰值 allocated 显存约为 5.52 GiB。
+
+默认数据模式为 `mosaic_2x2`，要求 HDF5 同时包含等长的 `images` 和 `metadata_json`。训练短语由 `leaf_style`、`leaf_category` 和 `palette.name` 自动生成；旁路 `metadata.jsonl` 不会在训练启动时整文件扫描。
 
 每个 run 的输出目录包括：
 
@@ -96,6 +100,7 @@ python ../main.py web
 - `events.jsonl`：结构化训练事件。
 - `metrics.jsonl`：周期指标。
 - `samples/`：采样图片。
+- 条件采样会在 PNG 旁写入同名 JSON，记录四条短语、槽位顺序、guidance 和 seed。
 - `checkpoints/`：latest、step、final 或 interrupt checkpoint。
 - `web/launch_config.yaml`：Web 启动该 run 的配置。
 - `web/train.log`：训练 stdout/stderr。
@@ -103,6 +108,7 @@ python ../main.py web
 ## 行为约定
 
 - 数据集默认采用 fail-fast 策略：坏图片、缺失 HDF5 或损坏样本会直接报错并指出来源。需要跳过坏样本时，设置 `data.bad_sample_policy: skip` 和 `data.max_bad_sample_retries`。
+- `conditioning.enabled: true` 与 `data.sample_mode: mosaic_2x2` 必须同时启用；无条件单图训练则同时关闭条件并使用 `sample_mode: single`。
 - `runtime.compile_fallback_to_eager` 默认是 `false`，`torch.compile` 初始化失败会直接暴露；显式设为 `true` 才允许回退到 eager，并在 setup event 中记录跳过原因。
 - Web run 状态使用固定枚举；后端重启后仍可能存在但已脱离当前管理器的 run 会显示为 `orphaned`。
 
