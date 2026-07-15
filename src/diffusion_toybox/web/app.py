@@ -143,12 +143,15 @@ def sample_run(
             raise HTTPException(status_code=400, detail="Run does not have text conditioning enabled.")
         max_length = int(conditioning.get("max_prompt_bytes", 96))
         tokenizer = BytePromptTokenizer(max_length)
-        tokenizer.encode_prompts(payload.prompts)
-        record = run_manager.queue_control(
-            run_id,
-            ControlCommandType.SAMPLE,
-            payload.model_dump(mode="json"),
-        )
+        if payload.mode == "full_image":
+            if payload.prompt is None:
+                raise ValueError("full_image requires one prompt.")
+            tokenizer.encode_full_prompt(payload.prompt)
+        else:
+            if payload.prompts is None:
+                raise ValueError("mosaic_2x2 requires four prompts.")
+            tokenizer.encode_prompts(payload.prompts)
+        record = run_manager.request_sample(run_id, payload.model_dump(mode="json", exclude_none=True))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if record is None:

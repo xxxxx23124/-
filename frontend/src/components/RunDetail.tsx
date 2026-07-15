@@ -112,6 +112,8 @@ export function RunDetail({
   mode?: "summary" | "artifacts";
 }) {
   const [prompts, setPrompts] = useState<[string, string, string, string]>(["", "", "", ""]);
+  const [prompt, setPrompt] = useState("");
+  const [sampleMode, setSampleMode] = useState<"full_image" | "mosaic_2x2">("full_image");
   const [guidanceScale, setGuidanceScale] = useState(3);
 
   if (!run) {
@@ -127,7 +129,11 @@ export function RunDetail({
   const isRunning = run.status === "running";
   const isActive = run.status === "running" || run.status === "stopping";
   const canResume = ["stopped", "failed", "interrupted", "finished"].includes(run.status) && run.artifacts.checkpoints.length > 0;
-  const canSample = isRunning && prompts.every((prompt) => prompt.trim().length > 0) && Number.isFinite(guidanceScale) && guidanceScale >= 0;
+  const canUseSampler = isRunning || (!isActive && run.artifacts.checkpoints.length > 0);
+  const hasValidPrompt = sampleMode === "full_image"
+    ? prompt.trim().length > 0
+    : prompts.every((value) => value.trim().length > 0);
+  const canSample = canUseSampler && hasValidPrompt && Number.isFinite(guidanceScale) && guidanceScale >= 0;
 
   function updatePrompt(index: number, value: string) {
     setPrompts((current) => current.map((prompt, promptIndex) => (promptIndex === index ? value : prompt)) as [string, string, string, string]);
@@ -145,8 +151,10 @@ export function RunDetail({
         </div>
         <div className="run-actions">
           <ToolbarButton
-            title="按四格短语采样"
-            onClick={() => onSample({ prompts, guidance_scale: guidanceScale })}
+            title={sampleMode === "full_image" ? "按单条标签生成完整图" : "按四格短语采样"}
+            onClick={() => onSample(sampleMode === "full_image"
+              ? { mode: "full_image", prompt, guidance_scale: guidanceScale }
+              : { mode: "mosaic_2x2", prompts, guidance_scale: guidanceScale })}
             disabled={!canSample}
             busy={busy.sampling}
           >
@@ -193,19 +201,35 @@ export function RunDetail({
           <h3>
             <ImageIcon size={16} /> Sample
           </h3>
-          <div className="sample-prompt-grid">
-            {["左上", "右上", "左下", "右下"].map((label, index) => (
-              <label key={label}>
-                <span>{label}</span>
-                <textarea
-                  value={prompts[index]}
-                  placeholder="style: asymmetric sprig; category: compound; palette: blue green"
-                  onChange={(event) => updatePrompt(index, event.currentTarget.value)}
-                  disabled={!isRunning}
-                />
-              </label>
-            ))}
+          <div className="sample-mode-toggle" role="group" aria-label="采样任务">
+            <button type="button" className={sampleMode === "full_image" ? "active" : ""} onClick={() => setSampleMode("full_image")}>完整单图</button>
+            <button type="button" className={sampleMode === "mosaic_2x2" ? "active" : ""} onClick={() => setSampleMode("mosaic_2x2")}>四格拼图</button>
           </div>
+          {sampleMode === "full_image" ? (
+            <label className="field sample-full-prompt">
+              <span>整图标签</span>
+              <textarea
+                value={prompt}
+                placeholder="style: asymmetric sprig; category: compound; palette: blue green"
+                onChange={(event) => setPrompt(event.currentTarget.value)}
+                disabled={!canUseSampler}
+              />
+            </label>
+          ) : (
+            <div className="sample-prompt-grid">
+              {["左上", "右上", "左下", "右下"].map((label, index) => (
+                <label key={label}>
+                  <span>{label}</span>
+                  <textarea
+                    value={prompts[index]}
+                    placeholder="style: asymmetric sprig; category: compound; palette: blue green"
+                    onChange={(event) => updatePrompt(index, event.currentTarget.value)}
+                    disabled={!canUseSampler}
+                  />
+                </label>
+              ))}
+            </div>
+          )}
           <label className="guidance-field">
             <span>CFG Guidance</span>
             <input
@@ -215,7 +239,7 @@ export function RunDetail({
               step="0.1"
               value={guidanceScale}
               onChange={(event) => setGuidanceScale(event.currentTarget.valueAsNumber)}
-              disabled={!isRunning}
+              disabled={!canUseSampler}
             />
           </label>
           <div className="sample-frame">{latestSampleSrc ? <img alt="Latest sample" src={latestSampleSrc} /> : <span>暂无 sample</span>}</div>

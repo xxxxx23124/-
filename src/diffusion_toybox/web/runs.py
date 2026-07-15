@@ -52,6 +52,16 @@ class RunRecord:
         self.status = coerce_run_status(self.status)
 
 
+@dataclass
+class OfflineSampleProcess:
+    run_id: str
+    command_id: str
+    process: subprocess.Popen[Any]
+    event_path: Path
+    log_path: Path
+    output_dir: Path
+
+
 def relative_path(path: Path) -> str:
     try:
         return str(path.resolve().relative_to(PROJECT_ROOT))
@@ -370,6 +380,7 @@ class RunManager:
     def __init__(self, store: RunStore | None = None):
         self.store = store or RunStore()
         self.processes: dict[str, subprocess.Popen[Any]] = {}
+        self.sample_processes: dict[str, OfflineSampleProcess] = {}
         self.recover_stale_running()
 
     def recover_stale_running(self) -> None:
@@ -413,6 +424,97 @@ class RunManager:
                 env=env,
                 creationflags=process_creationflags(),
             )
+
+    def _refresh_sample_processes(self) -> None:
+        for run_id, job in list(self.sample_processes.items()):
+            return_code = job.process.poll()
+            if return_code is None:
+                continue
+            payload: dict[str, Any] = {
+                "command_id": job.command_id,
+                "offline": True,
+                "return_code": return_code,
+                "log": relative_path(job.log_path),
+            }
+            event_type = "sample" if return_code == 0 else "sample_error"
+            if return_code == 0:
+                sample_path = latest_sample(job.output_dir)
+                if sample_path is not None:
+                    payload["path"] = relative_path(sample_path)
+            else:
+                payload["error"] = read_tail(job.log_path)
+            append_event(job.event_path, event_type, payload)
+            self.sample_processes.pop(run_id, None)
+
+    def _spawn_offline_sample(
+        self,
+        record: RunRecord,
+        payload: Mapping[str, Any],
+    ) -> RunRecord:
+        self._refresh_sample_processes()
+        if record.run_id in self.sample_processes:
+            raise ValueError("An offline sample is already running for this run.")
+        checkpoint = latest_resume_checkpoint(record.output_dir)
+        if checkpoint is None:
+            raise ValueError("No checkpoint is available for sampling this run.")
+
+        command_id = uuid.uuid4().hex[:12]
+        samples_dir = record.output_dir / "samples"
+        log_path = record.output_dir / "web" / f"sample_{command_id}.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        command = [
+            sys.executable,
+            "main.py",
+            "sample",
+            str(checkpoint),
+            "--output-dir",
+            str(samples_dir),
+            "--mode",
+            str(payload["mode"]),
+            "--guidance-scale",
+            str(payload.get("guidance_scale", 3.0)),
+            "--command-id",
+            command_id,
+        ]
+        prompt = payload.get("prompt")
+        prompts = payload.get("prompts")
+        if isinstance(prompt, str):
+            command.extend(("--prompt", prompt))
+        if isinstance(prompts, list) and len(prompts) == 4:
+            command.append("--prompts")
+            command.extend(str(value) for value in prompts)
+
+        env = os.environ.copy()
+        env["PYTHONUNBUFFERED"] = "1"
+        with log_path.open("ab", buffering=0) as log_file:
+            process = subprocess.Popen(
+                command,
+                cwd=PROJECT_ROOT,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                env=env,
+                creationflags=process_creationflags(),
+            )
+        self.sample_processes[record.run_id] = OfflineSampleProcess(
+            run_id=record.run_id,
+            command_id=command_id,
+            process=process,
+            event_path=record.event_path,
+            log_path=log_path,
+            output_dir=record.output_dir,
+        )
+        append_event(
+            record.event_path,
+            "control",
+            {
+                "command": ControlCommandType.SAMPLE.value,
+                "command_id": command_id,
+                "offline": True,
+                "checkpoint": relative_path(checkpoint),
+                **dict(payload),
+            },
+        )
+        return record
 
     def launch(self, config_payload: Mapping[str, Any]) -> RunRecord:
         run_id = f"{time.strftime('%Y%m%d_%H%M%S')}_{int((time.time() % 1) * 1000):03d}"
@@ -532,13 +634,29 @@ class RunManager:
         return record
 
     def get(self, run_id: str) -> RunRecord | None:
+        self._refresh_sample_processes()
         record = self.store.get(run_id)
         if record is None:
             return None
         return self.refresh(record)
 
     def list(self) -> list[RunRecord]:
+        self._refresh_sample_processes()
         return [self.refresh(record) for record in self.store.list()]
+
+    def request_sample(
+        self,
+        run_id: str,
+        payload: Mapping[str, Any],
+    ) -> RunRecord | None:
+        record = self.get(run_id)
+        if record is None:
+            return None
+        if record.status == RunStatus.RUNNING:
+            return self.queue_control(run_id, ControlCommandType.SAMPLE, payload)
+        if record.status in {RunStatus.STOPPING, RunStatus.ORPHANED}:
+            raise ValueError(f"Run status {record.status.value!r} cannot start sampling.")
+        return self._spawn_offline_sample(record, payload)
 
     def stop(self, run_id: str) -> RunRecord | None:
         record = self.store.get(run_id)

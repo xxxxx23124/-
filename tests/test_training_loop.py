@@ -399,7 +399,7 @@ class TrainingLoopTests(unittest.TestCase):
             )
             events = JsonlEventSink(workspace.events_path, echo=False)
 
-            def fake_sample(_trainer, _config, step, samples_dir, *, command_id=None):
+            def fake_sample(_trainer, _config, step, samples_dir, *, command_id=None, **_kwargs):
                 samples_dir.mkdir(parents=True, exist_ok=True)
                 path = samples_dir / f"sample_step_{step:08d}_{command_id}.png"
                 path.write_bytes(b"png")

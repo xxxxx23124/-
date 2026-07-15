@@ -9,13 +9,43 @@ from typing import Any
 import numpy as np
 import torch
 from torch.optim.lr_scheduler import LambdaLR
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Sampler
 
 from src.diffusion_toybox.config import TrainConfig
 from src.diffusion_toybox.data.fractal_dataset import FractalDataset
 from src.diffusion_toybox.diffusion.config import EDMConfig, TorchCompileConfig
 from src.diffusion_toybox.diffusion.trainer import EDMTrainer
 from src.diffusion_toybox.models.transunet import DiffusionTransUNet, TransUNetConfig
+
+
+class BalancedMixedBatchSampler(Sampler[list[int]]):
+    """Yield batches containing equal full-image and mosaic virtual indices."""
+
+    def __init__(self, base_length: int, batch_size: int, generator: torch.Generator):
+        if base_length < 1:
+            raise ValueError("base_length must be positive.")
+        if batch_size < 2 or batch_size % 2 != 0:
+            raise ValueError("Balanced mixed batches require a positive even batch_size.")
+        self.base_length = int(base_length)
+        self.batch_size = int(batch_size)
+        self.generator = generator
+        self.per_task = self.batch_size // 2
+
+    def __len__(self) -> int:
+        return self.base_length // self.per_task
+
+    def __iter__(self):
+        full_indices = torch.randperm(self.base_length, generator=self.generator).tolist()
+        mosaic_indices = torch.randperm(self.base_length, generator=self.generator).tolist()
+        usable = len(self) * self.per_task
+        for offset in range(0, usable, self.per_task):
+            batch = full_indices[offset:offset + self.per_task]
+            batch.extend(
+                index + self.base_length
+                for index in mosaic_indices[offset:offset + self.per_task]
+            )
+            order = torch.randperm(self.batch_size, generator=self.generator).tolist()
+            yield [batch[index] for index in order]
 
 
 def resolve_device(device: str) -> torch.device:
@@ -66,15 +96,27 @@ def create_dataloader(config: TrainConfig, device: torch.device) -> DataLoader:
             "lower data.batch_size or provide more images."
         )
 
+    loader_generator = make_generator(config.runtime.seed)
     loader_kwargs: dict[str, Any] = {
-        "batch_size": config.data.batch_size,
-        "shuffle": True,
-        "drop_last": True,
         "num_workers": config.data.num_workers,
         "pin_memory": config.data.pin_memory and device.type == "cuda",
         "worker_init_fn": seed_worker,
-        "generator": make_generator(config.runtime.seed),
+        "generator": loader_generator,
     }
+    if config.data.sample_mode == "mixed":
+        loader_kwargs["batch_sampler"] = BalancedMixedBatchSampler(
+            dataset.base_length,
+            config.data.batch_size,
+            loader_generator,
+        )
+    else:
+        loader_kwargs.update(
+            {
+                "batch_size": config.data.batch_size,
+                "shuffle": True,
+                "drop_last": True,
+            }
+        )
     if config.data.num_workers > 0:
         loader_kwargs["persistent_workers"] = True
         loader_kwargs["prefetch_factor"] = config.data.prefetch_factor

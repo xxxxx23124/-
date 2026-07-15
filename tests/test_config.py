@@ -23,7 +23,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(restored.effective_batch_size, 128)
         self.assertEqual(payload["data"]["batch_size"], 4)
         self.assertEqual(payload["data"]["gradient_accumulation_steps"], 32)
-        self.assertEqual(payload["data"]["sample_mode"], "mosaic_2x2")
+        self.assertEqual(payload["data"]["sample_mode"], "mixed")
         self.assertEqual(payload["data"]["image_size"], 128)
         self.assertEqual(payload["data"]["bad_sample_policy"], "raise")
         self.assertEqual(payload["data"]["max_bad_sample_retries"], 8)
@@ -78,6 +78,17 @@ class ConfigTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             TrainConfig.from_mapping(payload)
 
+    def test_mixed_mode_requires_even_batch_and_positive_dense_increment(self) -> None:
+        payload = default_train_config().as_plain_dict()
+        payload["data"]["batch_size"] = 3
+        with self.assertRaises(ValidationError):
+            TrainConfig.from_mapping(payload)
+
+        payload = default_train_config().as_plain_dict()
+        payload["model"]["dense_inc"] = 0
+        with self.assertRaises(ValidationError):
+            TrainConfig.from_mapping(payload)
+
     def test_create_edm_config_maps_train_config_contract(self) -> None:
         config = default_train_config()
         edm_config = create_edm_config(config)
@@ -110,7 +121,7 @@ class ConfigTests(unittest.TestCase):
     def test_default_model_is_near_target_parameter_count(self) -> None:
         model = create_model(default_train_config())
         total = count_model_parameters(model)["total"]
-        self.assertEqual(total, 99_202_128)
+        self.assertEqual(total, 99_201_360)
         self.assertGreaterEqual(total, 95_000_000)
         self.assertLessEqual(total, 105_000_000)
 

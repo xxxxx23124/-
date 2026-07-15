@@ -27,6 +27,15 @@ def build_parser() -> argparse.ArgumentParser:
     web_parser = subparsers.add_parser("web", help="Launch the local experiment panel.")
     web_parser.add_argument("--host", default="0.0.0.0")
     web_parser.add_argument("--port", type=int, default=8000)
+
+    sample_parser = subparsers.add_parser("sample", help="Sample one image from a checkpoint.")
+    sample_parser.add_argument("checkpoint", help="Training checkpoint path.")
+    sample_parser.add_argument("--output-dir", required=True, help="Directory for the PNG and JSON sidecar.")
+    sample_parser.add_argument("--mode", choices=("full_image", "mosaic_2x2"), required=True)
+    sample_parser.add_argument("--prompt", default=None, help="Single full-image composite prompt.")
+    sample_parser.add_argument("--prompts", nargs=4, default=None, help="Four mosaic prompts in slot order.")
+    sample_parser.add_argument("--guidance-scale", type=float, default=None)
+    sample_parser.add_argument("--command-id", default="offline")
     return parser
 
 
@@ -57,6 +66,21 @@ def main() -> None:
         from src.diffusion_toybox.web.app import run_dev_server
 
         run_dev_server(host=args.host, port=args.port)
+        return
+
+    if args.command == "sample":
+        from src.diffusion_toybox.inference import sample_checkpoint
+
+        path = sample_checkpoint(
+            args.checkpoint,
+            args.output_dir,
+            mode=args.mode,
+            prompt=args.prompt,
+            prompts=args.prompts,
+            guidance_scale=args.guidance_scale,
+            command_id=args.command_id,
+        )
+        print(path)
         return
 
     parser.error(f"unknown command: {args.command}")

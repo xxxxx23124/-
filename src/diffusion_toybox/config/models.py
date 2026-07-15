@@ -44,9 +44,9 @@ class DataConfig(ConfigBase):
     total_steps: int = Field(200_000, ge=1, description="Number of optimizer steps to run.")
     batch_size: int = Field(16, ge=1, description="Images per micro-batch.")
     gradient_accumulation_steps: int = Field(8, ge=1, description="Micro-batches per optimizer step.")
-    sample_mode: Literal["single", "mosaic_2x2"] = Field(
-        "mosaic_2x2",
-        description="Return one image or a conditioned 2x2 mosaic assembled from four samples.",
+    sample_mode: Literal["single", "mosaic_2x2", "mixed"] = Field(
+        "mixed",
+        description="Return unconditioned images, conditioned mosaics, or a balanced full-image/mosaic mix.",
     )
     num_workers: int = Field(4, ge=0, description="DataLoader worker count.")
     pin_memory: bool = Field(True, description="Use pinned host memory when training on CUDA.")
@@ -138,7 +138,7 @@ class ModelConfig(ConfigBase):
     rope_base: float = Field(500.0, gt=0)
     rope_max_size: int | tuple[int, int] | None = None
     groups: int = Field(4, ge=1)
-    dense_inc: int = Field(12, ge=0)
+    dense_inc: int = Field(12, ge=1)
     dual_path_expansion_ratio: int = Field(4, ge=1)
     stem_channels: int = Field(48, ge=1)
     encoder_channels: tuple[int, ...] = (48, 96, 220)
@@ -323,12 +323,15 @@ class TrainConfig(ConfigBase):
     def _validate_paths(self) -> TrainConfig:
         if self.paths.resume and self.paths.init_from:
             raise ValueError("Use either resume or init_from, not both.")
-        if self.conditioning.enabled and self.data.sample_mode != "mosaic_2x2":
-            raise ValueError("conditioning.enabled requires data.sample_mode='mosaic_2x2'.")
-        if not self.conditioning.enabled and self.data.sample_mode == "mosaic_2x2":
-            raise ValueError("data.sample_mode='mosaic_2x2' requires conditioning.enabled.")
-        if self.data.sample_mode == "mosaic_2x2" and self.image_size_square % 2 != 0:
-            raise ValueError("mosaic_2x2 requires an even square image_size.")
+        conditioned_modes = {"mosaic_2x2", "mixed"}
+        if self.conditioning.enabled and self.data.sample_mode not in conditioned_modes:
+            raise ValueError("conditioning.enabled requires a conditioned data.sample_mode.")
+        if not self.conditioning.enabled and self.data.sample_mode in conditioned_modes:
+            raise ValueError("Conditioned data.sample_mode requires conditioning.enabled.")
+        if self.data.sample_mode in conditioned_modes and self.image_size_square % 2 != 0:
+            raise ValueError("Conditioned mosaic training requires an even square image_size.")
+        if self.data.sample_mode == "mixed" and self.data.batch_size % 2 != 0:
+            raise ValueError("data.sample_mode='mixed' requires an even batch_size for a 1:1 task mix.")
         return self
 
     @property

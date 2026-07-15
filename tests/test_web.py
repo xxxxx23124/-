@@ -25,18 +25,28 @@ class WebTests(unittest.TestCase):
             prompts=("fern", "leaf", "grass", "fan"),
             guidance_scale=3.0,
         )
+        self.assertEqual(request.mode, "mosaic_2x2")
+        assert request.prompts is not None
         self.assertEqual(len(request.prompts), 4)
         with self.assertRaises(ValidationError):
             SampleRequest.model_validate({"prompts": ["fern", "leaf", "grass"]})
         with self.assertRaises(ValidationError):
             SampleRequest.model_validate({"prompts": ["fern", "", "grass", "fan"]})
 
+        full_request = SampleRequest.model_validate(
+            {"mode": "full_image", "prompt": "style: fern; category: fern; palette: green"}
+        )
+        self.assertEqual(full_request.mode, "full_image")
+        self.assertIsNone(full_request.prompts)
+        with self.assertRaises(ValidationError):
+            SampleRequest.model_validate({"mode": "full_image", "prompts": ["a", "b", "c", "d"]})
+
     def test_config_api_returns_default_config(self) -> None:
         client = TestClient(app)
         response = client.get("/api/configs/default")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["data"]["batch_size"], 4)
-        self.assertEqual(response.json()["data"]["sample_mode"], "mosaic_2x2")
+        self.assertEqual(response.json()["data"]["sample_mode"], "mixed")
         self.assertIs(response.json()["conditioning"]["enabled"], True)
         self.assertIs(response.json()["edm"]["use_router_auxiliary_loss"], True)
 
@@ -110,10 +120,13 @@ class WebTests(unittest.TestCase):
             )
             store.upsert(record)
 
-            updated = manager.queue_control(
+            updated = manager.request_sample(
                 "run_1",
-                "sample",
-                {"prompts": ["fern", "leaf", "grass", "fan"], "guidance_scale": 3.0},
+                {
+                    "mode": "mosaic_2x2",
+                    "prompts": ["fern", "leaf", "grass", "fan"],
+                    "guidance_scale": 3.0,
+                },
             )
 
             self.assertIsNotNone(updated)
@@ -128,6 +141,78 @@ class WebTests(unittest.TestCase):
             del store
             gc.collect()
             time.sleep(0.1)
+
+    def test_stopped_run_spawns_offline_checkpoint_sample(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = RunStore(Path(tmp) / "runs.sqlite3")
+            manager = RunManager(store)
+            output_dir = Path(tmp) / "run_1"
+            checkpoint = output_dir / "checkpoints" / "latest.pt"
+            checkpoint.parent.mkdir(parents=True)
+            checkpoint.write_bytes(b"checkpoint")
+            record = RunRecord(
+                run_id="run_1",
+                status=RunStatus.FINISHED,
+                pid=None,
+                created_at=1.0,
+                updated_at=1.0,
+                output_dir=output_dir,
+                config_path=output_dir / "web" / "config.yaml",
+                log_path=output_dir / "web" / "train.log",
+                event_path=output_dir / "events.jsonl",
+                config=default_train_config().as_plain_dict(),
+            )
+            store.upsert(record)
+            fake_process = SimpleNamespace(pid=789, poll=lambda: None)
+
+            with patch("src.diffusion_toybox.web.runs.subprocess.Popen", return_value=fake_process) as spawn:
+                updated = manager.request_sample(
+                    "run_1",
+                    {
+                        "mode": "full_image",
+                        "prompt": "style: fern; category: fern; palette: green",
+                        "guidance_scale": 3.0,
+                    },
+                )
+
+            self.assertIsNotNone(updated)
+            command = spawn.call_args.args[0]
+            self.assertIn("sample", command)
+            self.assertIn("full_image", command)
+            self.assertIn("--prompt", command)
+            self.assertIn("run_1", manager.sample_processes)
+            event_text = record.event_path.read_text(encoding="utf-8")
+            self.assertIn('"offline": true', event_text)
+            del updated
+            del manager
+            del store
+            gc.collect()
+            time.sleep(0.1)
+
+    def test_stopped_run_sampling_requires_checkpoint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = RunStore(Path(tmp) / "runs.sqlite3")
+            manager = RunManager(store)
+            output_dir = Path(tmp) / "run_1"
+            store.upsert(
+                RunRecord(
+                    run_id="run_1",
+                    status=RunStatus.FINISHED,
+                    pid=None,
+                    created_at=1.0,
+                    updated_at=1.0,
+                    output_dir=output_dir,
+                    config_path=output_dir / "web" / "config.yaml",
+                    log_path=output_dir / "web" / "train.log",
+                    event_path=output_dir / "events.jsonl",
+                    config=default_train_config().as_plain_dict(),
+                )
+            )
+            with self.assertRaisesRegex(ValueError, "No checkpoint"):
+                manager.request_sample(
+                    "run_1",
+                    {"mode": "full_image", "prompt": "fern", "guidance_scale": 3.0},
+                )
 
     def test_run_manager_resumes_original_run(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

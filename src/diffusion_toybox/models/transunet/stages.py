@@ -501,11 +501,15 @@ class BottleneckTransformerStage(nn.Module):
         x: torch.Tensor,
         sigma_emb: torch.Tensor,
         text_context: torch.Tensor | None = None,
+        text_context_mask: torch.Tensor | None = None,
+        task_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         def main_path(
             x_in: torch.Tensor,
             sigma_emb_in: torch.Tensor,
             text_context_in: torch.Tensor | None,
+            text_context_mask_in: torch.Tensor | None,
+            task_ids_in: torch.Tensor | None,
         ) -> torch.Tensor:
             x_feat = self.proj_in(x_in, sigma_emb_in)
             B, C, H, W = x_feat.shape
@@ -522,9 +526,13 @@ class BottleneckTransformerStage(nn.Module):
                     width=W
                 )
                 if text_context_in is not None:
+                    if text_context_mask_in is None or task_ids_in is None:
+                        raise ValueError("Text context mask and task_ids are required with text context.")
                     text_update = self.text_cross_layers[layer_idx](
                         state_tokens,
                         text_context_in,
+                        text_context_mask_in,
+                        task_ids_in,
                         height=H,
                         width=W,
                     )
@@ -549,13 +557,23 @@ class BottleneckTransformerStage(nn.Module):
         if self.training and self.gradient_checkpointing:
             if text_context is None:
                 return checkpoint(
-                    lambda x_in, sigma_in: main_path(x_in, sigma_in, None),
+                    lambda x_in, sigma_in: main_path(x_in, sigma_in, None, None, None),
                     x,
                     sigma_emb,
                     use_reentrant=False,
                 )
-            return checkpoint(main_path, x, sigma_emb, text_context, use_reentrant=False)
-        return main_path(x, sigma_emb, text_context)
+            if text_context_mask is None or task_ids is None:
+                raise ValueError("Text context mask and task_ids are required with text context.")
+            return checkpoint(
+                main_path,
+                x,
+                sigma_emb,
+                text_context,
+                text_context_mask,
+                task_ids,
+                use_reentrant=False,
+            )
+        return main_path(x, sigma_emb, text_context, text_context_mask, task_ids)
 
 
 class Stem(nn.Module):
@@ -604,4 +622,3 @@ class SigmaToRGB(nn.Module):
 
     def forward(self, x: torch.Tensor, sigma_emb: torch.Tensor):
         return self.conv(x, sigma_emb)
-

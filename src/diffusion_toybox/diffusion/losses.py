@@ -15,6 +15,10 @@ from src.diffusion_toybox.diffusion.tensors import (
     ensure_same_shape,
     randn,
 )
+from src.diffusion_toybox.models.transunet.conditioning import (
+    FULL_IMAGE_TASK_ID,
+    MOSAIC_2X2_TASK_ID,
+)
 
 
 def use_ortho_auxiliary_loss(config: EDMConfig) -> bool:
@@ -72,6 +76,7 @@ def edm_loss(
     sigmas: torch.Tensor | None = None,
     token_ids: torch.Tensor | None = None,
     token_mask: torch.Tensor | None = None,
+    task_ids: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     precond = as_edm_precond(denoiser)
     config = config or (precond.config if precond is not None else EDMConfig())
@@ -98,12 +103,14 @@ def edm_loss(
 
     sigma_img = append_dims(sigmas, images.ndim)
     noisy_images = images + noise * sigma_img
-    if token_ids is None and token_mask is None:
+    if token_ids is None and token_mask is None and task_ids is None:
         denoised = denoiser(noisy_images, sigmas)
     elif token_ids is None or token_mask is None:
         raise ValueError("token_ids and token_mask must be provided together.")
-    else:
+    elif task_ids is None:
         denoised = denoiser(noisy_images, sigmas, token_ids, token_mask)
+    else:
+        denoised = denoiser(noisy_images, sigmas, token_ids, token_mask, task_ids)
     if not torch.is_tensor(denoised):
         raise TypeError("denoiser output must be a Tensor.")
     ensure_same_shape("denoiser output", denoised, images, expected_name="images")
@@ -121,6 +128,17 @@ def edm_loss(
         "sigma_min": sigmas.min().detach(),
         "sigma_max": sigmas.max().detach(),
     }
+    if task_ids is not None:
+        task_ids = task_ids.to(device=per_sample_loss.device, dtype=torch.long)
+        for task_id, task_name in (
+            (FULL_IMAGE_TASK_ID, "full_image"),
+            (MOSAIC_2X2_TASK_ID, "mosaic_2x2"),
+        ):
+            selected = (task_ids == task_id).to(dtype=per_sample_loss.dtype)
+            count = selected.sum()
+            task_loss = (per_sample_loss * selected).sum() / count.clamp_min(1.0)
+            logs[f"denoising_loss_{task_name}"] = task_loss.detach()
+            logs[f"sample_count_{task_name}"] = count.detach()
     return loss, logs
 
 

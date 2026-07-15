@@ -1,5 +1,7 @@
 from src.diffusion_toybox.models.transunet.conditioning import (
     BYTE_VOCAB_SIZE,
+    FULL_IMAGE_TASK_ID,
+    MOSAIC_2X2_TASK_ID,
     NUM_CONDITION_SLOTS,
     BytePromptTokenizer,
     TextConditionEncoder,
@@ -17,6 +19,8 @@ from src.diffusion_toybox.models.transunet.model import DiffusionTransUNet
 
 __all__ = [
     "BYTE_VOCAB_SIZE",
+    "FULL_IMAGE_TASK_ID",
+    "MOSAIC_2X2_TASK_ID",
     "NUM_CONDITION_SLOTS",
     "BytePromptTokenizer",
     "DiffusionTransUNet",

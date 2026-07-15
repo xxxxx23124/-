@@ -118,8 +118,23 @@ def main() -> None:
 
         images = np.zeros((4, 8, 8, 3), dtype=np.uint8)
         images[:, 2:6, 2:6, :] = 192
+        metadata = [
+            json.dumps(
+                {
+                    "leaf_style": f"style_{index}",
+                    "leaf_category": "fern",
+                    "palette": {"name": "deep_green"},
+                }
+            )
+            for index in range(4)
+        ]
         with h5py.File(data_path, "w") as hdf5_file:
             hdf5_file.create_dataset("images", data=images)
+            hdf5_file.create_dataset(
+                "metadata_json",
+                data=metadata,
+                dtype=h5py.string_dtype(encoding="utf-8"),
+            )
 
         config = TrainConfig.from_mapping(_tiny_training_payload(data_path, output_dir))
         save_train_config(config_path, config)
@@ -158,6 +173,17 @@ def main() -> None:
             raise SystemExit("Tiny training did not emit a setup event.")
         if setup_events[-1].get("payload", {}).get("torch_compile_enabled") is not True:
             raise SystemExit("Tiny training did not enable torch.compile.")
+
+        metrics = _read_jsonl(metrics_path)
+        latest_metrics = metrics[-1] if metrics else {}
+        for key in (
+            "mean_denoising_loss_full_image",
+            "mean_denoising_loss_mosaic_2x2",
+            "mean_sample_count_full_image",
+            "mean_sample_count_mosaic_2x2",
+        ):
+            if key not in latest_metrics:
+                raise SystemExit(f"Tiny mixed training did not emit {key}.")
 
         print("verify_tiny_training=ok")
 

@@ -20,6 +20,7 @@ from src.diffusion_toybox.diffusion.tensors import (
     ensure_sample_shape,
     randn,
 )
+from src.diffusion_toybox.models.transunet.conditioning import NUM_CONDITION_TASKS
 
 
 def edm_sigma_schedule(
@@ -51,6 +52,7 @@ def sample_edm(
     num_steps: int | None = None,
     token_ids: torch.Tensor | None = None,
     token_mask: torch.Tensor | None = None,
+    task_ids: torch.Tensor | None = None,
     guidance_scale: float | None = None,
 ) -> torch.Tensor:
     precond_model = as_edm_precond(model)
@@ -79,16 +81,38 @@ def sample_edm(
             raise ValueError("Condition batch size must match sample batch size.")
         token_ids = token_ids.to(device=device, dtype=torch.long)
         token_mask = token_mask.to(device=device, dtype=torch.bool)
+    elif task_ids is not None:
+        raise ValueError("task_ids requires token_ids and token_mask.")
+    if task_ids is not None:
+        if task_ids.shape != (shape[0],):
+            raise ValueError("task_ids must have shape [B] and match the sample batch size.")
+        task_ids = task_ids.to(device=device, dtype=torch.long)
+        if bool(((task_ids < 0) | (task_ids >= NUM_CONDITION_TASKS)).any().item()):
+            raise ValueError("task_ids contains an unsupported condition task.")
 
     def denoise(input_images: torch.Tensor, sigma_batch: torch.Tensor) -> torch.Tensor:
         if token_ids is None or token_mask is None:
             return denoiser(input_images, sigma_batch)
+        if task_ids is None:
+            if guidance_scale == 0:
+                return denoiser(input_images, sigma_batch, token_ids, torch.zeros_like(token_mask))
+            conditioned = denoiser(input_images, sigma_batch, token_ids, token_mask)
+            if guidance_scale == 1:
+                return conditioned
+            unconditioned = denoiser(input_images, sigma_batch, token_ids, torch.zeros_like(token_mask))
+            return unconditioned + guidance_scale * (conditioned - unconditioned)
         if guidance_scale == 0:
-            return denoiser(input_images, sigma_batch, token_ids, torch.zeros_like(token_mask))
-        conditioned = denoiser(input_images, sigma_batch, token_ids, token_mask)
+            return denoiser(input_images, sigma_batch, token_ids, torch.zeros_like(token_mask), task_ids)
+        conditioned = denoiser(input_images, sigma_batch, token_ids, token_mask, task_ids)
         if guidance_scale == 1:
             return conditioned
-        unconditioned = denoiser(input_images, sigma_batch, token_ids, torch.zeros_like(token_mask))
+        unconditioned = denoiser(
+            input_images,
+            sigma_batch,
+            token_ids,
+            torch.zeros_like(token_mask),
+            task_ids,
+        )
         return unconditioned + guidance_scale * (conditioned - unconditioned)
 
     was_training = raw.training

@@ -21,6 +21,11 @@ from src.diffusion_toybox.diffusion.runtime import (
 )
 from src.diffusion_toybox.diffusion.sampler import maybe_ema_context, sample_edm
 from src.diffusion_toybox.diffusion.tensors import ensure_image_batch
+from src.diffusion_toybox.models.transunet.conditioning import (
+    FULL_IMAGE_TASK_ID,
+    MOSAIC_2X2_TASK_ID,
+    NUM_CONDITION_TASKS,
+)
 
 
 class EDMTrainer:
@@ -99,23 +104,42 @@ class EDMTrainer:
             images = images.contiguous(memory_format=torch.channels_last)
         return ensure_image_batch("batch images", images)
 
-    def prepare_conditioning(self, batch: Any, batch_size: int) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    def prepare_conditioning(
+        self,
+        batch: Any,
+        batch_size: int,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
         if not isinstance(batch, Mapping):
-            return None, None
+            return None, None, None
         token_ids = batch.get("token_ids")
         token_mask = batch.get("token_mask")
         if token_ids is None and token_mask is None:
-            return None, None
+            return None, None, None
         if not torch.is_tensor(token_ids) or not torch.is_tensor(token_mask):
             raise TypeError("Mapping batch token_ids and token_mask must both be tensors.")
         if token_ids.shape != token_mask.shape or token_ids.ndim != 3:
             raise ValueError("Batch token_ids and token_mask must have matching [B, 4, L] shapes.")
         if token_ids.shape[0] != batch_size:
             raise ValueError("Condition batch size must match image batch size.")
+        task_ids = batch.get("task_ids")
+        if task_ids is None:
+            task_ids = torch.full((batch_size,), MOSAIC_2X2_TASK_ID, dtype=torch.long)
+        if not torch.is_tensor(task_ids) or task_ids.shape != (batch_size,):
+            raise ValueError("Batch task_ids must be a tensor shaped [B].")
+        task_ids = task_ids.to(dtype=torch.long)
+        if bool(((task_ids < 0) | (task_ids >= NUM_CONDITION_TASKS)).any().item()):
+            raise ValueError("Batch task_ids contains an unsupported condition task.")
+        prompt_present = token_mask.to(dtype=torch.bool).any(dim=2)
+        full_valid = prompt_present[:, 0] & ~prompt_present[:, 1:].any(dim=1)
+        mosaic_valid = prompt_present.all(dim=1)
+        valid = torch.where(task_ids == FULL_IMAGE_TASK_ID, full_valid, mosaic_valid)
+        if not bool(valid.all().item()):
+            raise ValueError("Batch prompt slots do not match their task_ids.")
         non_blocking = self.config.non_blocking_to_device and self.device.type == "cuda"
         return (
             token_ids.to(device=self.device, dtype=torch.long, non_blocking=non_blocking),
             token_mask.to(device=self.device, dtype=torch.bool, non_blocking=non_blocking),
+            task_ids.to(device=self.device, dtype=torch.long, non_blocking=non_blocking),
         )
 
     def train_batch(
@@ -128,7 +152,7 @@ class EDMTrainer:
         batch_global_step = self.global_step
         batch_micro_step = self.micro_step + 1
         images = self.prepare_images(batch)
-        token_ids, token_mask = self.prepare_conditioning(batch, images.shape[0])
+        token_ids, token_mask, task_ids = self.prepare_conditioning(batch, images.shape[0])
         if token_mask is not None and self.config.condition_dropout > 0:
             dropped = torch.rand(
                 (images.shape[0],),
@@ -144,6 +168,7 @@ class EDMTrainer:
             generator=generator,
             token_ids=token_ids,
             token_mask=token_mask,
+            task_ids=task_ids,
         )
         aux_loss, aux_logs = get_auxiliary_losses(self.model, self.config, images.device, images.dtype)
         total_loss = loss + aux_loss
@@ -176,6 +201,9 @@ class EDMTrainer:
         }
         for key, value in aux_logs.items():
             out[key] = float(value.cpu())
+        for key, value in logs.items():
+            if key.startswith("denoising_loss_") or key.startswith("sample_count_"):
+                out[key] = float(value.cpu())
         return out
 
     def _step_optimizer(self) -> float | None:
@@ -248,6 +276,7 @@ class EDMTrainer:
         clamp: bool = False,
         token_ids: torch.Tensor | None = None,
         token_mask: torch.Tensor | None = None,
+        task_ids: torch.Tensor | None = None,
         guidance_scale: float | None = None,
     ) -> torch.Tensor:
         with maybe_ema_context(self.ema, self.model, use_ema):
@@ -261,6 +290,7 @@ class EDMTrainer:
                 clamp=clamp,
                 token_ids=token_ids,
                 token_mask=token_mask,
+                task_ids=task_ids,
                 guidance_scale=guidance_scale,
             )
 

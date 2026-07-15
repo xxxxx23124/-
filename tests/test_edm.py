@@ -17,6 +17,7 @@ from src.diffusion_toybox.diffusion.tensors import (
     ensure_finite_tensor,
     ensure_positive_sigma,
 )
+from src.diffusion_toybox.models.transunet.conditioning import FULL_IMAGE_TASK_ID
 
 
 class TinyDenoiser(torch.nn.Module):
@@ -77,6 +78,7 @@ class ConditionalRecordingDenoiser(torch.nn.Module):
         super().__init__()
         self.weight = torch.nn.Parameter(torch.ones(()))
         self.seen_masks: list[torch.Tensor] = []
+        self.seen_tasks: list[torch.Tensor] = []
 
     def forward(
         self,
@@ -84,8 +86,11 @@ class ConditionalRecordingDenoiser(torch.nn.Module):
         sigma: torch.Tensor,
         token_ids: torch.Tensor,
         token_mask: torch.Tensor,
+        task_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         self.seen_masks.append(token_mask.detach().clone())
+        if task_ids is not None:
+            self.seen_tasks.append(task_ids.detach().clone())
         conditioned = token_mask.any(dim=(1, 2)).to(dtype=x.dtype).view(-1, 1, 1, 1)
         return torch.ones_like(x) * conditioned * self.weight
 
@@ -332,6 +337,25 @@ class EDMTests(unittest.TestCase):
         self.assertEqual(len(guided_model.seen_masks), 2)
         self.assertTrue(guided_model.seen_masks[0].all())
         self.assertFalse(guided_model.seen_masks[1].any())
+
+        task_model = ConditionalRecordingDenoiser()
+        task_ids = torch.tensor([FULL_IMAGE_TASK_ID])
+        sample_edm(
+            task_model,
+            shape,
+            config,
+            device="cpu",
+            latents=torch.zeros(shape),
+            token_ids=token_ids,
+            token_mask=token_mask,
+            task_ids=task_ids,
+            guidance_scale=3.0,
+        )
+        self.assertEqual(len(task_model.seen_tasks), 2)
+        self.assertTrue(torch.equal(task_model.seen_tasks[0], task_ids))
+        self.assertTrue(torch.equal(task_model.seen_tasks[1], task_ids))
+        self.assertTrue(task_model.seen_masks[0].all())
+        self.assertFalse(task_model.seen_masks[1].any())
 
     def test_checkpoint_roundtrip(self) -> None:
         model = TinyDenoiser()

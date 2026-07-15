@@ -1,6 +1,6 @@
 # DiffusionToybox
 
-DiffusionToybox 是一个面向分形叶子四宫格图像的文字条件 EDM 扩散模型训练和本地实验面板。每个 128×128 样本由四张 64×64 子图组成，四条短语依次控制左上、右上、左下、右下。
+DiffusionToybox 是一个面向分形叶子的多任务文字条件 EDM 扩散模型训练和本地实验面板。模型同时学习单条复合标签控制完整 128×128 图，以及四条标签分别控制 2×2 四宫格。
 
 ## 项目结构
 
@@ -45,6 +45,12 @@ python main.py web
 python main.py train configs/defaults/train.yaml
 ```
 
+从 checkpoint 独立生成一张完整图：
+
+```bash
+python main.py sample runs/example/checkpoints/latest.pt --output-dir runs/example/samples --mode full_image --prompt "style: classic fern; category: fern; palette: deep green"
+```
+
 校验并输出规范化配置：
 
 ```bash
@@ -65,7 +71,7 @@ python main.py write-default-config configs/defaults/train.yaml
 - 配置编辑、校验、保存和加载。
 - 启动/停止训练子进程。
 - metrics 曲线、日志尾部、最新 sample 预览。
-- 训练中 run 的四格文字条件采样和 CFG guidance。
+- 训练中或已完成 run 的整图/四格文字条件采样和 CFG guidance。
 - samples/checkpoints 产物入口。
 
 后端把 run 索引写入 `runs/experiments.sqlite3`，大文件仍保存在每个 run 的输出目录。后端重启后会从 SQLite 和文件系统恢复历史；如果重启前有运行中的进程，会标记为 `unknown` 或 `interrupted`。
@@ -90,9 +96,9 @@ python ../main.py web
 
 ## 训练输出
 
-默认 `configs/defaults/train.yaml` 构建的模型为 99,202,128 参数。模型和文字 Transformer 的 Linear、Conv、Attention、MLP 与归一化均不包含可学习 bias。默认使用 FP32、batch 4、梯度累积 32；在 16GB RTX 4090 Laptop 上完成一次含 AdamW step 的 smoke test 时，峰值 allocated 显存约为 5.52 GiB。
+默认 `configs/defaults/train.yaml` 构建的模型为 99,201,360 参数。模型和文字 Transformer 的 Linear、Conv、Attention、MLP 与归一化均不包含可学习 bias。默认使用 FP32、batch 4、梯度累积 32；在 16GB RTX 4090 Laptop 上完成一次含 AdamW step 的 smoke test 时，峰值 allocated 显存约为 5.52 GiB。
 
-默认数据模式为 `mosaic_2x2`，要求 HDF5 同时包含等长的 `images` 和 `metadata_json`。训练短语由 `leaf_style`、`leaf_category` 和 `palette.name` 自动生成；旁路 `metadata.jsonl` 不会在训练启动时整文件扫描。
+默认数据模式为 `mixed`，每个 batch 按 1:1 混合原始 128×128 整图与 2×2 四格，要求 HDF5 同时包含等长的 `images` 和 `metadata_json`。训练短语由 `leaf_style`、`leaf_category` 和 `palette.name` 自动生成；旁路 `metadata.jsonl` 不会在训练启动时整文件扫描。
 
 每个 run 的输出目录包括：
 
@@ -100,7 +106,7 @@ python ../main.py web
 - `events.jsonl`：结构化训练事件。
 - `metrics.jsonl`：周期指标。
 - `samples/`：采样图片。
-- 条件采样会在 PNG 旁写入同名 JSON，记录四条短语、槽位顺序、guidance 和 seed。
+- 条件采样会在 PNG 旁写入同名 JSON，记录任务、标签、guidance、seed、step 和 checkpoint。
 - `checkpoints/`：latest、step、final 或 interrupt checkpoint。
 - `web/launch_config.yaml`：Web 启动该 run 的配置。
 - `web/train.log`：训练 stdout/stderr。
@@ -108,7 +114,7 @@ python ../main.py web
 ## 行为约定
 
 - 数据集默认采用 fail-fast 策略：坏图片、缺失 HDF5 或损坏样本会直接报错并指出来源。需要跳过坏样本时，设置 `data.bad_sample_policy: skip` 和 `data.max_bad_sample_retries`。
-- `conditioning.enabled: true` 与 `data.sample_mode: mosaic_2x2` 必须同时启用；无条件单图训练则同时关闭条件并使用 `sample_mode: single`。
+- 条件训练使用 `data.sample_mode: mixed` 或 `mosaic_2x2`；`mixed` 要求偶数 batch 以保持严格 1:1。无条件单图训练需关闭条件并使用 `sample_mode: single`。
 - `runtime.compile_fallback_to_eager` 默认是 `false`，`torch.compile` 初始化失败会直接暴露；显式设为 `true` 才允许回退到 eager，并在 setup event 中记录跳过原因。
 - Web run 状态使用固定枚举；后端重启后仍可能存在但已脱离当前管理器的 run 会显示为 `orphaned`。
 

@@ -9,6 +9,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 NUM_CONDITION_SLOTS = 4
+FULL_IMAGE_TASK_ID = 0
+MOSAIC_2X2_TASK_ID = 1
+NUM_CONDITION_TASKS = 2
 PAD_TOKEN_ID = 0
 BOS_TOKEN_ID = 1
 EOS_TOKEN_ID = 2
@@ -74,6 +77,18 @@ class BytePromptTokenizer:
         encoded = [self.encode_prompt(prompt) for prompt in prompts]
         token_ids = torch.stack([item[0] for item in encoded], dim=0)
         token_mask = torch.stack([item[1] for item in encoded], dim=0)
+        return token_ids, token_mask
+
+    def encode_full_prompt(self, prompt: str) -> tuple[torch.Tensor, torch.Tensor]:
+        token_ids = torch.full(
+            (NUM_CONDITION_SLOTS, self.max_length),
+            PAD_TOKEN_ID,
+            dtype=torch.long,
+        )
+        token_mask = torch.zeros_like(token_ids, dtype=torch.bool)
+        prompt_ids, prompt_mask = self.encode_prompt(prompt)
+        token_ids[0] = prompt_ids
+        token_mask[0] = prompt_mask
         return token_ids, token_mask
 
 
@@ -163,9 +178,9 @@ class TextConditionEncoder(nn.Module):
         self.null_prompt = nn.Parameter(torch.empty(dim))
         self.slot_embedding = nn.Parameter(torch.empty(NUM_CONDITION_SLOTS, dim))
         self.global_token = nn.Parameter(torch.empty(1, 1, dim))
+        self.task_embedding = nn.Embedding(NUM_CONDITION_TASKS, dim)
         self.slot_mixer = BiasFreeSequenceBlock(dim, num_heads, ffn_mult)
         self.context_norm = BiasFreeRMSNorm(dim)
-        self.null_context = nn.Parameter(torch.empty(1, NUM_CONDITION_SLOTS + 1, dim))
         self._init_parameters()
 
     def _init_parameters(self) -> None:
@@ -173,9 +188,14 @@ class TextConditionEncoder(nn.Module):
         nn.init.normal_(self.null_prompt, std=0.02)
         nn.init.normal_(self.slot_embedding, std=0.02)
         nn.init.normal_(self.global_token, std=0.02)
-        nn.init.normal_(self.null_context, std=0.02)
+        nn.init.normal_(self.task_embedding.weight, std=0.02)
 
-    def forward(self, token_ids: torch.Tensor, token_mask: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        token_ids: torch.Tensor,
+        token_mask: torch.Tensor,
+        task_ids: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         if token_ids.ndim != 3 or token_mask.shape != token_ids.shape:
             raise ValueError("token_ids and token_mask must have shape [B, 4, L].")
         batch, slots, length = token_ids.shape
@@ -183,9 +203,12 @@ class TextConditionEncoder(nn.Module):
             raise ValueError(f"Expected {NUM_CONDITION_SLOTS} condition slots, got {slots}.")
         if length != self.max_length:
             raise ValueError(f"Expected token length {self.max_length}, got {length}.")
+        if task_ids.shape != (batch,):
+            raise ValueError(f"task_ids must have shape [B], got {tuple(task_ids.shape)}.")
 
         token_ids = token_ids.to(dtype=torch.long)
         token_mask = token_mask.to(dtype=torch.bool)
+        task_ids = task_ids.to(device=token_ids.device, dtype=torch.long)
         flat_ids = token_ids.reshape(batch * slots, length)
         flat_mask = token_mask.reshape(batch * slots, length)
         prompt_present = flat_mask.any(dim=1)
@@ -202,21 +225,18 @@ class TextConditionEncoder(nn.Module):
         slots_context = pooled.reshape(batch, slots, self.dim) + self.slot_embedding.unsqueeze(0)
 
         global_context = self.global_token.expand(batch, -1, -1)
+        global_context = global_context + self.task_embedding(task_ids).unsqueeze(1)
         context = torch.cat((global_context, slots_context), dim=1)
-        context_mask = torch.ones(
-            (batch, NUM_CONDITION_SLOTS + 1),
-            device=context.device,
-            dtype=torch.bool,
+        context_mask = torch.cat(
+            (
+                torch.ones((batch, 1), device=context.device, dtype=torch.bool),
+                prompt_present.reshape(batch, slots),
+            ),
+            dim=1,
         )
         context = self.slot_mixer(context, context_mask)
         context = self.context_norm(context)
-
-        condition_present = token_mask.any(dim=2).all(dim=1)
-        return torch.where(
-            condition_present.view(batch, 1, 1),
-            context,
-            self.null_context.expand(batch, -1, -1),
-        )
+        return context, context_mask
 
 
 class TextCrossAttention(nn.Module):
@@ -253,10 +273,29 @@ class TextCrossAttention(nn.Module):
         mask[torch.arange(height * width, device=device), slot_ids + 1] = True
         return mask
 
+    @staticmethod
+    def _task_attention_mask(
+        height: int,
+        width: int,
+        task_ids: torch.Tensor,
+        device: torch.device,
+    ) -> torch.Tensor:
+        mosaic_mask = TextCrossAttention._slot_attention_mask(height, width, device)
+        full_mask = torch.zeros_like(mosaic_mask)
+        full_mask[:, :2] = True
+        task_ids = task_ids.to(device=device, dtype=torch.long)
+        return torch.where(
+            (task_ids == FULL_IMAGE_TASK_ID).view(-1, 1, 1),
+            full_mask.unsqueeze(0),
+            mosaic_mask.unsqueeze(0),
+        )
+
     def forward(
         self,
         query: torch.Tensor,
         context: torch.Tensor,
+        context_mask: torch.Tensor,
+        task_ids: torch.Tensor,
         *,
         height: int,
         width: int,
@@ -266,6 +305,10 @@ class TextCrossAttention(nn.Module):
             raise ValueError("Text cross-attention query length does not match height*width.")
         if context.shape[0] != batch or context.shape[1] != NUM_CONDITION_SLOTS + 1:
             raise ValueError("Text context must have shape [B, 5, D].")
+        if context_mask.shape != context.shape[:2]:
+            raise ValueError("Text context mask must have shape [B, 5].")
+        if task_ids.shape != (batch,):
+            raise ValueError("task_ids must have shape [B].")
 
         normalized_query = self.query_norm(query)
         normalized_context = self.context_norm(context)
@@ -278,7 +321,9 @@ class TextCrossAttention(nn.Module):
         v = v.view(batch, context_length, self.num_heads, self.head_dim).transpose(1, 2)
         q = self.q_norm(q)
         k = self.k_norm(k)
-        attention_mask = self._slot_attention_mask(height, width, query.device)[None, None, :, :]
+        route_mask = self._task_attention_mask(height, width, task_ids, query.device)
+        attention_mask = route_mask & context_mask.to(device=query.device, dtype=torch.bool).unsqueeze(1)
+        attention_mask = attention_mask.unsqueeze(1)
         out = F.scaled_dot_product_attention(q, k, v, attn_mask=attention_mask)
         out = out.transpose(1, 2).reshape(batch, query_length, query_dim)
         return self.to_out(out)

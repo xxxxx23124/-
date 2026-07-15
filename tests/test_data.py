@@ -13,9 +13,12 @@ from PIL import Image
 
 from src.diffusion_toybox.data.fractal_dataset import FractalDataset
 from src.diffusion_toybox.models.transunet.conditioning import (
+    FULL_IMAGE_TASK_ID,
+    MOSAIC_2X2_TASK_ID,
     BytePromptTokenizer,
     metadata_to_prompt,
 )
+from src.diffusion_toybox.training.factory import BalancedMixedBatchSampler
 
 
 class FractalDatasetTests(unittest.TestCase):
@@ -121,6 +124,44 @@ class FractalDatasetTests(unittest.TestCase):
             expected_ids, expected_mask = tokenizer.encode_prompts([metadata_to_prompt(item) for item in metadata])
             self.assertTrue(torch.equal(sample["token_ids"], expected_ids))
             self.assertTrue(torch.equal(sample["token_mask"], expected_mask))
+            self.assertEqual(int(sample["task_ids"]), MOSAIC_2X2_TASK_ID)
+
+    def test_mixed_mode_returns_original_full_image_and_balanced_virtual_indices(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "fractals.h5"
+            metadata = self._write_hdf5(path)
+            dataset = FractalDataset(
+                root=path,
+                image_size=8,
+                sample_mode="mixed",
+                max_prompt_bytes=64,
+                random_horizontal_flip=False,
+                random_geometric_augment=False,
+            )
+
+            full_sample = dataset[0]
+            with patch.object(dataset, "_mosaic_indices", return_value=[0, 1, 2, 3]):
+                mosaic_sample = dataset[dataset.base_length]
+            dataset.close()
+
+            self.assertEqual(len(dataset), 8)
+            self.assertEqual(tuple(full_sample["images"].shape), (3, 8, 8))
+            self.assertEqual(int(full_sample["task_ids"]), FULL_IMAGE_TASK_ID)
+            self.assertTrue(full_sample["token_mask"][0].any())
+            self.assertFalse(full_sample["token_mask"][1:].any())
+            expected_ids, expected_mask = BytePromptTokenizer(64).encode_full_prompt(
+                metadata_to_prompt(metadata[0])
+            )
+            self.assertTrue(torch.equal(full_sample["token_ids"], expected_ids))
+            self.assertTrue(torch.equal(full_sample["token_mask"], expected_mask))
+            self.assertEqual(int(mosaic_sample["task_ids"]), MOSAIC_2X2_TASK_ID)
+
+            sampler = BalancedMixedBatchSampler(4, 4, torch.Generator().manual_seed(7))
+            batches = list(sampler)
+            self.assertEqual(len(batches), 2)
+            for batch in batches:
+                self.assertEqual(sum(index < 4 for index in batch), 2)
+                self.assertEqual(sum(index >= 4 for index in batch), 2)
 
     def test_mosaic_requires_matching_embedded_metadata(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

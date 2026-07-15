@@ -2,6 +2,7 @@ import torch
 import torch.nn as nn
 
 from src.diffusion_toybox.models.transunet.conditioning import (
+    MOSAIC_2X2_TASK_ID,
     NUM_CONDITION_SLOTS,
     TextConditionEncoder,
 )
@@ -179,6 +180,8 @@ class DiffusionTransUNet(nn.Module):
             raise ValueError("dual_path_expansion_ratio must be an integer.")
         if c.dual_path_expansion_ratio <= 0:
             raise ValueError("dual_path_expansion_ratio must be positive.")
+        if c.dense_inc <= 0:
+            raise ValueError("dense_inc must be positive.")
         if c.ortho_weight < 0:
             raise ValueError("ortho_weight must be non-negative.")
         if c.router_balance_weight < 0 or c.router_entropy_weight < 0:
@@ -269,9 +272,11 @@ class DiffusionTransUNet(nn.Module):
         sigma: torch.Tensor,
         token_ids: torch.Tensor | None = None,
         token_mask: torch.Tensor | None = None,
+        task_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         sigma_emb = self.sigma_embedding(sigma)
         text_context = None
+        text_context_mask = None
         if self.text_conditioner is not None:
             if token_ids is None and token_mask is None:
                 token_ids = torch.zeros(
@@ -282,11 +287,19 @@ class DiffusionTransUNet(nn.Module):
                 token_mask = torch.zeros_like(token_ids, dtype=torch.bool)
             elif token_ids is None or token_mask is None:
                 raise ValueError("token_ids and token_mask must be provided together.")
-            text_context = self.text_conditioner(
+            if task_ids is None:
+                task_ids = torch.full(
+                    (x.shape[0],),
+                    MOSAIC_2X2_TASK_ID,
+                    device=x.device,
+                    dtype=torch.long,
+                )
+            text_context, text_context_mask = self.text_conditioner(
                 token_ids.to(device=x.device),
                 token_mask.to(device=x.device),
+                task_ids.to(device=x.device),
             )
-        elif token_ids is not None or token_mask is not None:
+        elif token_ids is not None or token_mask is not None or task_ids is not None:
             raise ValueError("This model was created with conditioning disabled.")
         x = self.stem(x, sigma_emb)
 
@@ -296,7 +309,7 @@ class DiffusionTransUNet(nn.Module):
             skips.append(x)
             x = downsample(x, sigma_emb)
 
-        x = self.bot_stage(x, sigma_emb, text_context)
+        x = self.bot_stage(x, sigma_emb, text_context, text_context_mask, task_ids)
 
         for upsample, fusion, stage, skip in zip(
                 self.upsamples,
@@ -357,4 +370,3 @@ class DiffusionTransUNet(nn.Module):
             return router_loss_total
 
         return router_loss_total / router_loss_count
-

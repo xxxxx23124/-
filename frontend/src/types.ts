@@ -78,7 +78,14 @@ export type RunEvent = {
   payload: Record<string, ConfigValue>;
 };
 
-export type SampleRequest = {
-  prompts: [string, string, string, string];
-  guidance_scale: number;
-};
+export type SampleRequest =
+  | {
+      mode: "full_image";
+      prompt: string;
+      guidance_scale: number;
+    }
+  | {
+      mode: "mosaic_2x2";
+      prompts: [string, string, string, string];
+      guidance_scale: number;
+    };

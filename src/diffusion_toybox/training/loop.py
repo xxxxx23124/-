@@ -18,7 +18,11 @@ from tqdm.auto import tqdm
 from src.diffusion_toybox.config import TrainConfig, save_train_config
 from src.diffusion_toybox.diffusion.checkpoint import load_checkpoint, save_checkpoint
 from src.diffusion_toybox.diffusion.trainer import EDMTrainer
-from src.diffusion_toybox.models.transunet.conditioning import BytePromptTokenizer
+from src.diffusion_toybox.models.transunet.conditioning import (
+    FULL_IMAGE_TASK_ID,
+    MOSAIC_2X2_TASK_ID,
+    BytePromptTokenizer,
+)
 from src.diffusion_toybox.training.events import (
     JsonlEventSink,
     RunningAverages,
@@ -289,47 +293,72 @@ def sample_and_save(
     samples_dir: Path,
     *,
     command_id: str | None = None,
+    mode: str = "mosaic_2x2",
+    prompt: str | None = None,
     prompts: list[str] | tuple[str, str, str, str] | None = None,
     guidance_scale: float | None = None,
+    checkpoint: str | None = None,
 ) -> Path:
     samples_dir.mkdir(parents=True, exist_ok=True)
     generator = make_generator(config.runtime.sample_seed, trainer.device)
     image_size = config.image_size_square
-    token_ids = None
-    token_mask = None
+    normalized_prompt = None
     normalized_prompts = None
-    if prompts is not None:
+    if mode == "full_image":
+        if prompt is None or not prompt.strip():
+            raise ValueError("full_image sampling requires one non-empty prompt.")
+        if prompts is not None:
+            raise ValueError("full_image sampling does not accept four prompts.")
+        tokenizer = BytePromptTokenizer(config.conditioning.max_prompt_bytes)
+        prompt_ids, prompt_mask = tokenizer.encode_full_prompt(prompt)
+        normalized_prompt = prompt.strip()
+        task_id = FULL_IMAGE_TASK_ID
+    elif mode == "mosaic_2x2":
+        if prompts is None:
+            raise ValueError("mosaic_2x2 sampling requires exactly four prompts.")
+        if prompt is not None:
+            raise ValueError("mosaic_2x2 sampling does not accept a single prompt.")
         tokenizer = BytePromptTokenizer(config.conditioning.max_prompt_bytes)
         prompt_ids, prompt_mask = tokenizer.encode_prompts(prompts)
-        token_ids = prompt_ids.unsqueeze(0).expand(config.outputs.sample_batch_size, -1, -1).contiguous()
-        token_mask = prompt_mask.unsqueeze(0).expand(config.outputs.sample_batch_size, -1, -1).contiguous()
         normalized_prompts = list(prompts)
+        task_id = MOSAIC_2X2_TASK_ID
+    else:
+        raise ValueError(f"Unsupported sample mode: {mode!r}.")
+    sample_batch_size = 1 if command_id is not None else config.outputs.sample_batch_size
+    token_ids = prompt_ids.unsqueeze(0).expand(sample_batch_size, -1, -1).contiguous()
+    token_mask = prompt_mask.unsqueeze(0).expand(sample_batch_size, -1, -1).contiguous()
+    task_ids = torch.full((sample_batch_size,), task_id, dtype=torch.long)
     samples = trainer.sample(
-        (config.outputs.sample_batch_size, 3, image_size, image_size),
+        (sample_batch_size, 3, image_size, image_size),
         use_ema=config.outputs.sample_use_ema,
         generator=generator,
         clamp=True,
         token_ids=token_ids,
         token_mask=token_mask,
+        task_ids=task_ids,
         guidance_scale=guidance_scale,
     )
     images = (samples.float().cpu() + 1.0) * 0.5
     images = images.clamp(0.0, 1.0)
     suffix = f"_{safe_command_id(command_id)}" if command_id else ""
     path = samples_dir / f"sample_step_{step:08d}{suffix}.png"
-    save_image(images, path, nrow=min(config.outputs.sample_nrow, config.outputs.sample_batch_size))
+    save_image(images, path, nrow=min(config.outputs.sample_nrow, sample_batch_size))
+    sidecar = {
+        "mode": mode,
+        "guidance_scale": config.conditioning.guidance_scale if guidance_scale is None else guidance_scale,
+        "seed": config.runtime.sample_seed,
+        "step": step,
+        "checkpoint": checkpoint,
+    }
+    if normalized_prompt is not None:
+        sidecar["prompt"] = normalized_prompt
     if normalized_prompts is not None:
-        sidecar = {
-            "prompts": normalized_prompts,
-            "slot_order": ["top_left", "top_right", "bottom_left", "bottom_right"],
-            "guidance_scale": config.conditioning.guidance_scale if guidance_scale is None else guidance_scale,
-            "seed": config.runtime.sample_seed,
-            "step": step,
-        }
-        path.with_suffix(".json").write_text(
-            json.dumps(sidecar, ensure_ascii=False, indent=2, sort_keys=True),
-            encoding="utf-8",
-        )
+        sidecar["prompts"] = normalized_prompts
+        sidecar["slot_order"] = ["top_left", "top_right", "bottom_left", "bottom_right"]
+    path.with_suffix(".json").write_text(
+        json.dumps(sidecar, ensure_ascii=False, indent=2, sort_keys=True),
+        encoding="utf-8",
+    )
     return path
 
 
@@ -483,9 +512,16 @@ class TrainingEngine:
             if command.command_type == ControlCommandType.SAMPLE:
                 payload = command.raw.get("payload")
                 payload = payload if isinstance(payload, dict) else {}
+                mode = payload.get("mode", "mosaic_2x2")
+                prompt = payload.get("prompt")
                 prompts = payload.get("prompts")
                 guidance_scale = payload.get("guidance_scale")
-                sample_kwargs: dict[str, Any] = {"command_id": command.command_id}
+                sample_kwargs: dict[str, Any] = {
+                    "command_id": command.command_id,
+                    "mode": mode if isinstance(mode, str) else "mosaic_2x2",
+                }
+                if isinstance(prompt, str):
+                    sample_kwargs["prompt"] = prompt
                 if isinstance(prompts, list):
                     sample_kwargs["prompts"] = prompts
                 if isinstance(guidance_scale, (int, float)) and not isinstance(guidance_scale, bool):

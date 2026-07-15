@@ -36,6 +36,7 @@ class EDMPrecond(nn.Module):
         sigma: torch.Tensor | float,
         token_ids: torch.Tensor | None = None,
         token_mask: torch.Tensor | None = None,
+        task_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         x = ensure_image_batch("x", x)
         sigma = as_batch_sigma(sigma, x.shape[0], x.device, x.dtype)
@@ -47,12 +48,14 @@ class EDMPrecond(nn.Module):
         c_in = torch.rsqrt(sigma_img.square() + sigma_data.square())
         c_noise = self._network_condition(sigma)
 
-        if token_ids is None and token_mask is None:
+        if token_ids is None and token_mask is None and task_ids is None:
             model_out = cast(Any, self.model)(c_in * x, c_noise)
         elif token_ids is None or token_mask is None:
             raise ValueError("token_ids and token_mask must be provided together.")
-        else:
+        elif task_ids is None:
             model_out = cast(Any, self.model)(c_in * x, c_noise, token_ids, token_mask)
+        else:
+            model_out = cast(Any, self.model)(c_in * x, c_noise, token_ids, token_mask, task_ids)
         if not torch.is_tensor(model_out):
             raise TypeError("denoiser output must be a Tensor.")
         ensure_same_shape("denoiser output", model_out, x, expected_name="x")
