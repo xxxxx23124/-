@@ -106,7 +106,7 @@ class FractalDataset(Dataset):
         )
         self.transform = self.full_transform if sample_mode == "single" else self.tile_transform
 
-        print(f"Found {len(self)} fractal images in: {self.root}")
+        print(f"Found {self.base_length} fractal images in: {self.root}")
 
     @staticmethod
     def _build_transform(
@@ -270,17 +270,20 @@ class FractalDataset(Dataset):
             return idx, image, prompt
 
         last_error: RuntimeError | None = None
-        for offset in range(self.max_bad_sample_retries + len(excluded) + 1):
+        max_attempts = min(self.max_bad_sample_retries + 1, self.base_length - len(excluded))
+        attempts = 0
+        for offset in range(self.base_length):
             candidate = (idx + offset) % self.base_length
             if candidate in excluded:
                 continue
+            attempts += 1
             try:
                 image, prompt = self._transform_conditioned_sample(candidate, transform)
                 return candidate, image, prompt
             except RuntimeError as exc:
                 last_error = exc
                 print(f"Skipping bad fractal sample: {exc}", flush=True)
-                if offset >= self.max_bad_sample_retries:
+                if attempts >= max_attempts:
                     break
         raise RuntimeError(
             f"Failed to load conditioned sample {idx} after bounded retries."

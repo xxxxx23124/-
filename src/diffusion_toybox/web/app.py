@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
 
@@ -32,7 +33,13 @@ from src.diffusion_toybox.web.contracts import (
 )
 from src.diffusion_toybox.web.runs import RunManager, read_jsonl_tail
 
-FRONTEND_DIST = PROJECT_ROOT / "frontend" / "dist"
+
+def resolve_frontend_dist() -> Path:
+    override = os.environ.get("DIFFUSION_TOYBOX_FRONTEND_DIST")
+    return Path(override).expanduser().resolve() if override else (PROJECT_ROOT / "frontend" / "dist").resolve()
+
+
+FRONTEND_DIST = resolve_frontend_dist()
 
 router = APIRouter()
 

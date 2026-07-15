@@ -94,6 +94,8 @@ pnpm run build
 python ../main.py web
 ```
 
+也可以通过 `DIFFUSION_TOYBOX_FRONTEND_DIST` 指定已构建前端目录。Docker 镜像使用该变量从 bind mount 之外的只读构建目录加载前端资源。
+
 ## 训练输出
 
 默认 `configs/defaults/train.yaml` 构建的模型为 84,839,936 参数。20 个 DualPathBlock 的 7×7 空间卷积采用四专家 depthwise 核，每张图由 sigma-only 路由器以稀疏 Top-1 方式只执行一个专家；其余卷积全部共享。模型和文字 Transformer 的 Linear、Conv、Attention、MLP 与归一化均不包含可学习 bias。
@@ -121,6 +123,7 @@ python ../main.py web
 - 条件训练使用 `data.sample_mode: mixed` 或 `mosaic_2x2`；`mixed` 要求偶数 batch 以保持严格 1:1。无条件单图训练需关闭条件并使用 `sample_mode: single`。
 - `runtime.torch_compile` 默认是 `false`。若实验性开启，`runtime.compile_fallback_to_eager` 默认仍为 `false`，compile 初始化失败会直接暴露；显式设为 `true` 才允许回退到 eager，并在 setup event 中记录跳过原因。
 - Web run 状态使用固定枚举；后端重启后仍可能存在但已脱离当前管理器的 run 会显示为 `orphaned`。
+- `paths.resume` 会恢复模型、优化器、EMA、学习率调度器和训练步数；数据加载与噪声随机流会从配置 seed 重新开始，因此不保证与中断前逐位连续。
 
 ## 测试
 
@@ -141,6 +144,12 @@ python -m unittest discover -s tests
 ```bash
 cd frontend
 pnpm run build
+```
+
+逐块校验 HDF5 图像数据；路径和 batch size 均可省略：
+
+```bash
+python scripts/check_h5.py generated_fractals/fractals.h5 --batch-size 2000
 ```
 
 ## CUDA 检查

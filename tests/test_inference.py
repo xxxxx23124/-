@@ -18,11 +18,11 @@ from src.diffusion_toybox.training.factory import (
 )
 
 
-def tiny_inference_config() -> TrainConfig:
+def tiny_inference_config(*, image_size: int = 16) -> TrainConfig:
     payload = default_train_config().as_plain_dict()
     payload["data"].update(
         {
-            "image_size": 128,
+            "image_size": image_size,
             "batch_size": 2,
             "gradient_accumulation_steps": 1,
             "num_workers": 0,
@@ -81,7 +81,7 @@ def tiny_inference_config() -> TrainConfig:
 
 
 class InferenceTests(unittest.TestCase):
-    def test_checkpoint_inference_writes_one_128_image_and_sidecar(self) -> None:
+    def test_checkpoint_inference_uses_checkpoint_image_size(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             checkpoint = root / "checkpoint.pt"
@@ -106,7 +106,7 @@ class InferenceTests(unittest.TestCase):
             )
 
             with Image.open(path) as image:
-                self.assertEqual(image.size, (128, 128))
+                self.assertEqual(image.size, (16, 16))
             sidecar = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
             self.assertEqual(sidecar["mode"], "full_image")
             self.assertEqual(sidecar["step"], 3)

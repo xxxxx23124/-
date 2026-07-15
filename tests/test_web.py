@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import gc
 import json
+import os
 import tempfile
 import time
 import unittest
@@ -14,7 +15,7 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from src.diffusion_toybox.config import default_train_config
-from src.diffusion_toybox.web.app import app
+from src.diffusion_toybox.web.app import app, resolve_frontend_dist
 from src.diffusion_toybox.web.contracts import RunStatus, SampleRequest
 from src.diffusion_toybox.web.runs import RunManager, RunRecord, RunStore
 
@@ -50,6 +51,12 @@ class WebTests(unittest.TestCase):
         self.assertIs(response.json()["conditioning"]["enabled"], True)
         self.assertEqual(response.json()["model"]["spatial_num_experts"], 4)
         self.assertNotIn("use_router_auxiliary_loss", response.json()["edm"])
+
+    def test_frontend_dist_environment_override(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            expected = Path(tmp) / "frontend-dist"
+            with patch.dict(os.environ, {"DIFFUSION_TOYBOX_FRONTEND_DIST": str(expected)}):
+                self.assertEqual(resolve_frontend_dist(), expected.resolve())
 
     def test_config_schema_uses_yaml_defaults(self) -> None:
         client = TestClient(app)
@@ -101,6 +108,25 @@ class WebTests(unittest.TestCase):
             del store
             gc.collect()
             time.sleep(0.1)
+
+    def test_launch_recognizes_canonical_yaml_output_default(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = RunStore(root / "runs.sqlite3")
+            manager = RunManager(store)
+            canonical_config = default_train_config()
+            canonical_config.paths.output_dir = "yaml/default/output"
+            fake_process = SimpleNamespace(pid=321, poll=lambda: None)
+
+            with (
+                patch("src.diffusion_toybox.web.runs.PROJECT_ROOT", root),
+                patch("src.diffusion_toybox.web.runs.default_train_config", return_value=canonical_config),
+                patch.object(manager, "_spawn_training_process", return_value=fake_process),
+            ):
+                record = manager.launch(canonical_config.as_plain_dict())
+
+            self.assertEqual(record.output_dir.parent, root / "runs")
+            self.assertNotEqual(record.output_dir, root / "yaml" / "default" / "output")
 
     def test_run_manager_queues_control_command(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -325,6 +351,41 @@ class WebTests(unittest.TestCase):
             del store
             gc.collect()
             time.sleep(0.1)
+
+    def test_run_manager_recovers_all_active_statuses(self) -> None:
+        cases = (
+            (RunStatus.RUNNING, True, RunStatus.ORPHANED),
+            (RunStatus.STOPPING, True, RunStatus.ORPHANED),
+            (RunStatus.RUNNING, False, RunStatus.INTERRUPTED),
+            (RunStatus.STOPPING, False, RunStatus.STOPPED),
+        )
+        for initial, alive, expected in cases:
+            with self.subTest(initial=initial, alive=alive), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                store = RunStore(root / "runs.sqlite3")
+                output_dir = root / "run_1"
+                store.upsert(
+                    RunRecord(
+                        run_id="run_1",
+                        status=initial,
+                        pid=123,
+                        created_at=1.0,
+                        updated_at=1.0,
+                        output_dir=output_dir,
+                        config_path=output_dir / "web" / "config.yaml",
+                        log_path=output_dir / "web" / "train.log",
+                        event_path=output_dir / "events.jsonl",
+                        config=default_train_config().as_plain_dict(),
+                    )
+                )
+
+                with patch("src.diffusion_toybox.web.runs.pid_exists", return_value=alive):
+                    RunManager(store)
+                restored = store.get("run_1")
+
+                self.assertIsNotNone(restored)
+                assert restored is not None
+                self.assertEqual(restored.status, expected)
 
     def test_run_store_rejects_corrupt_config_json(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

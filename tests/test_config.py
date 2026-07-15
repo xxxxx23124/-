@@ -106,6 +106,9 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(edm_config.guidance_scale, config.conditioning.guidance_scale)
         self.assertEqual(edm_config.torch_compile.fallback_to_eager, config.runtime.compile_fallback_to_eager)
 
+    def test_core_compile_fallback_matches_training_default(self) -> None:
+        self.assertFalse(TorchCompileConfig().fallback_to_eager)
+
     def test_schema_is_grouped_from_pydantic_models(self) -> None:
         schema = get_config_schema()
         group_keys = [group["key"] for group in schema["groups"]]

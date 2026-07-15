@@ -1,11 +1,8 @@
 from __future__ import annotations
 
 import re
-from copy import deepcopy
 from pathlib import Path
 from typing import Any, Mapping
-
-import yaml
 
 from src.diffusion_toybox.config.models import (
     DEFAULT_TRAIN_CONFIG_PATH,
@@ -15,7 +12,6 @@ from src.diffusion_toybox.config.models import (
     load_train_config_data,
     save_train_config,
 )
-from src.diffusion_toybox.config.schema import iter_field_keys
 
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 
@@ -24,39 +20,8 @@ def load_yaml(path: str | Path) -> dict[str, Any]:
     return load_train_config_data(path)
 
 
-def write_yaml(path: str | Path, data: Mapping[str, Any]) -> Path:
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as f:
-        yaml.safe_dump(dict(data), f, sort_keys=False, allow_unicode=True)
-    return path
-
-
 def load_train_config_dict(path: str | Path | None = None) -> dict[str, Any]:
     return TrainConfig.from_file(path or DEFAULT_TRAIN_CONFIG_PATH).as_plain_dict()
-
-
-def flatten_train_config(config: Mapping[str, Any]) -> dict[str, Any]:
-    field_to_group = iter_field_keys()
-    values: dict[str, Any] = {}
-    for field_name, group_name in field_to_group.items():
-        group = config.get(group_name, {})
-        if not isinstance(group, Mapping):
-            raise TypeError(f"Config group {group_name!r} must be a mapping.")
-        if field_name in group:
-            values[field_name] = deepcopy(group[field_name])
-    return values
-
-
-def nest_train_config(values: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
-    field_to_group = iter_field_keys()
-    nested: dict[str, dict[str, Any]] = {}
-    for field_name, value in values.items():
-        group_name = field_to_group.get(field_name)
-        if group_name is None:
-            continue
-        nested.setdefault(group_name, {})[field_name] = deepcopy(value)
-    return nested
 
 
 def sanitize_config_name(name: str) -> str:

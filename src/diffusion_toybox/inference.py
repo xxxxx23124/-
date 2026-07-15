@@ -47,10 +47,6 @@ def sample_checkpoint(
 ) -> Path:
     checkpoint_path = Path(checkpoint).resolve()
     config, payload = config_from_checkpoint(checkpoint_path)
-    if config.image_size_square != 128:
-        raise ValueError(
-            f"This inference path requires a 128x128 checkpoint, got {config.image_size_square}."
-        )
 
     device = resolve_device(config.runtime.device)
     model = create_model(config)

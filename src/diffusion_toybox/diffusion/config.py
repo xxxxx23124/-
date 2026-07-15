@@ -15,7 +15,7 @@ class TorchCompileConfig:
     require_cuda: bool = True
     disable_on_windows: bool = True
     suppress_errors: bool = False
-    fallback_to_eager: bool = True
+    fallback_to_eager: bool = False
     warn_on_skip: bool = True
 
     def __post_init__(self) -> None:

@@ -34,7 +34,13 @@ class ConfigBase(BaseModel):
 class PathsConfig(ConfigBase):
     data_root: str | None = Field("generated_fractals/fractals.h5", description="HDF5 file or image directory.")
     output_dir: str = Field("runs/fractal_edm_128", description="Directory for metrics, samples, checkpoints, and config snapshots.")
-    resume: str | None = Field(None, description="Checkpoint used to resume full training state.")
+    resume: str | None = Field(
+        None,
+        description=(
+            "Checkpoint used to resume model, optimizer, EMA, scheduler, and step state. "
+            "Random data streams restart from the configured seeds."
+        ),
+    )
     init_from: str | None = Field(None, description="Checkpoint or state dict used only to initialize model weights.")
     strict_init: bool = Field(True, description="Require init_from weights to match the model exactly.")
 

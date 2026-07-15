@@ -31,7 +31,6 @@ class ControlCommandType(str, Enum):
 
 
 ACTIVE_RUN_STATUSES = {RunStatus.RUNNING, RunStatus.STOPPING}
-RESUMABLE_RUN_STATUSES = {RunStatus.STOPPED, RunStatus.FAILED, RunStatus.INTERRUPTED, RunStatus.FINISHED}
 
 
 def coerce_run_status(value: str | RunStatus) -> RunStatus:

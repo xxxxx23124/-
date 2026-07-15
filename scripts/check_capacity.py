@@ -100,7 +100,6 @@ def main() -> int:
     device = resolve_device(config.runtime.device)
     if device.type == "cuda":
         set_tf32_enabled(config.runtime.allow_tf32)
-        torch.set_float32_matmul_precision("high")
 
     model = create_model(config).to(device=device, dtype=torch.float32)
     if config.runtime.channels_last and device.type == "cuda":

@@ -16,7 +16,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
-from src.diffusion_toybox.config import TrainConfig, save_train_config
+from src.diffusion_toybox.config import (
+    TrainConfig,
+    default_train_config,
+    save_train_config,
+)
 from src.diffusion_toybox.config.loader import PROJECT_ROOT
 from src.diffusion_toybox.web.contracts import (
     ACTIVE_RUN_STATUSES,
@@ -381,11 +385,11 @@ class RunManager:
         self.store = store or RunStore()
         self.processes: dict[str, subprocess.Popen[Any]] = {}
         self.sample_processes: dict[str, OfflineSampleProcess] = {}
-        self.recover_stale_running()
+        self.recover_active_runs()
 
-    def recover_stale_running(self) -> None:
+    def recover_active_runs(self) -> None:
         for record in self.store.list():
-            if record.status != RunStatus.RUNNING:
+            if record.status not in ACTIVE_RUN_STATUSES:
                 continue
             if pid_exists(record.pid):
                 self.store.update_status(
@@ -393,6 +397,13 @@ class RunManager:
                     RunStatus.ORPHANED,
                     exit_code=None,
                     error="Backend restarted while this run was active.",
+                )
+            elif record.status == RunStatus.STOPPING:
+                self.store.update_status(
+                    record.run_id,
+                    RunStatus.STOPPED,
+                    exit_code=None,
+                    error=None,
                 )
             else:
                 self.store.update_status(
@@ -525,7 +536,7 @@ class RunManager:
             raise ValueError("Config group 'paths' must be an object.")
 
         requested_output = paths.get("output_dir")
-        if not requested_output or requested_output == TrainConfig().paths.output_dir:
+        if not requested_output or requested_output == default_train_config().paths.output_dir:
             paths["output_dir"] = f"runs/{run_id}"
 
         config = TrainConfig.from_mapping(config_data)

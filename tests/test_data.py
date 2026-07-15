@@ -91,6 +91,38 @@ class FractalDatasetTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "after 1 attempts"):
                 _ = dataset[0]
 
+    def test_conditioned_retry_does_not_count_excluded_indices(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "fractals.h5"
+            self._write_hdf5(path)
+            dataset = FractalDataset(
+                root=path,
+                image_size=8,
+                sample_mode="mosaic_2x2",
+                bad_sample_policy="skip",
+                max_bad_sample_retries=1,
+                random_horizontal_flip=False,
+                random_geometric_augment=False,
+            )
+            attempted: list[int] = []
+
+            def load(index: int, _transform) -> tuple[torch.Tensor, str]:
+                attempted.append(index)
+                if index == 2:
+                    raise RuntimeError("bad sample")
+                return torch.zeros(3, 4, 4), "style: fern; category: fern; palette: green"
+
+            with patch.object(dataset, "_transform_conditioned_sample", side_effect=load):
+                actual_index, _, _ = dataset._conditioned_sample_with_policy(
+                    0,
+                    {0, 1},
+                    dataset.tile_transform,
+                )
+            dataset.close()
+
+            self.assertEqual(attempted, [2, 3])
+            self.assertEqual(actual_index, 3)
+
     def test_mosaic_preserves_slot_image_prompt_pairs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "fractals.h5"

@@ -8,7 +8,7 @@ from src.diffusion_toybox.config import (
     default_train_config,
     save_train_config,
 )
-from src.diffusion_toybox.training.train import train
+from src.diffusion_toybox.training.loop import train
 
 
 def build_parser() -> argparse.ArgumentParser:

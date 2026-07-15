@@ -6,4 +6,5 @@ h5py
 PyYAML
 pydantic
 fastapi
+httpx2
 uvicorn[standard]

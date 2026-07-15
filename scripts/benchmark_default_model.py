@@ -57,7 +57,6 @@ def main() -> int:
     config.runtime.torch_compile = False
 
     set_tf32_enabled(config.runtime.allow_tf32)
-    torch.set_float32_matmul_precision("high")
     device = torch.device("cuda")
 
     model = create_model(config).to(device=device, dtype=torch.float32)

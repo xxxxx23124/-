@@ -45,9 +45,10 @@ RUN python${PYTHON_VERSION} -m venv /opt/venv \
     && /opt/venv/bin/python -m pip install ${PRE_FLAG} --index-url ${PYTORCH_INDEX_URL} torch torchvision torchaudio \
     && /opt/venv/bin/python -m pip install -r requirements.txt
 
-ENV PATH=/opt/venv/bin:${PATH}
+ENV PATH=/opt/venv/bin:${PATH} \
+    DIFFUSION_TOYBOX_FRONTEND_DIST=/opt/diffusion-toybox-frontend
 
 COPY . .
-COPY --from=frontend-build /workspace/frontend/dist ./frontend/dist
+COPY --from=frontend-build /workspace/frontend/dist /opt/diffusion-toybox-frontend
 
 CMD ["python", "docker/verify_cuda.py"]
