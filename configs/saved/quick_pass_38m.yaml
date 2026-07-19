@@ -1,0 +1,122 @@
+paths:
+  data_root: generated_fractals/fractals.h5
+  output_dir: runs/fractal_edm_quick_pass_38m
+  resume: null
+  init_from: null
+  strict_init: true
+
+data:
+  image_size: 128
+  total_steps: 30000
+  batch_size: 10
+  gradient_accumulation_steps: 2
+  sample_mode: mixed
+  num_workers: 4
+  pin_memory: true
+  prefetch_factor: 2
+  random_horizontal_flip: true
+  random_geometric_augment: true
+  bad_sample_policy: raise
+  max_bad_sample_retries: 8
+
+optimizer:
+  lr: 0.0001
+  min_lr_ratio: 0.1
+  warmup_steps: 1000
+  weight_decay: 0.0001
+  adam_beta1: 0.9
+  adam_beta2: 0.95
+  adam_eps: 0.00000001
+  adamw_foreach: false
+  max_grad_norm: 1.0
+
+edm:
+  sigma_data: 0.5
+  p_mean: -1.2
+  p_std: 1.2
+  sigma_min: 0.002
+  sigma_max: 80.0
+  rho: 7.0
+  sample_num_steps: 32
+  s_churn: 0.0
+  s_min: 0.0
+  s_max: 100000000000000000000.0
+  s_noise: 1.0
+  noise_conditioning: edm
+  clamp_training_sigmas: true
+  ema_decay: 0.999
+  image_key: null
+  non_blocking_to_device: true
+
+model:
+  sigma_emb_dim: 160
+  sigma_hidden_dim: 320
+  sigma_layers: 3
+  sigma_fourier_scale: 16.0
+  spatial_num_experts: 3
+  expert_router_hidden_dim: 48
+  attn_head_dim: 32
+  rope_base: 500.0
+  rope_max_size: null
+  dense_inc: 24
+  dual_path_expansion_ratio: 3
+  stem_channels: 64
+  encoder_channels: [64, 128, 192]
+  encoder_blocks: [2, 3, 4]
+  decoder_blocks: [4, 3, 2]
+  decoder_channels: [192, 128, 64]
+  bottleneck_channels: 384
+  bottleneck_inner_channels: 384
+  bottleneck_layers: 6
+  bottleneck_heads: 12
+  bottleneck_ffn_hidden_channels: 1024
+  stage_transformer_blocks: 1
+  stage_transformer_ffn_mult: 2.0
+  use_qk_norm: true
+  mp_residual: true
+  encoder_attn_levels: [2]
+  decoder_attn_levels: [0]
+  encoder_attn_heads: 9
+  decoder_attn_heads: 9
+  expert_ortho_weight: 0.00001
+  router_temperature: 1.0
+  router_balance_weight: 0.01
+  gradient_checkpointing: false
+
+conditioning:
+  enabled: true
+  max_prompt_bytes: 96
+  text_dim: 192
+  text_layers: 2
+  text_heads: 6
+  text_ffn_mult: 4.0
+  condition_dropout: 0.1
+  guidance_scale: 3.0
+
+runtime:
+  allow_tf32: true
+  channels_last: true
+  torch_compile: false
+  compile_backend: inductor
+  compile_mode: default
+  compile_fullgraph: false
+  compile_dynamic: null
+  compile_require_cuda: true
+  compile_disable_on_windows: true
+  compile_suppress_errors: false
+  compile_fallback_to_eager: false
+  compile_warn_on_skip: true
+  seed: 42
+  sample_seed: 12345
+  device: auto
+  profile_timing: false
+
+outputs:
+  log_every: 50
+  checkpoint_every: 5000
+  checkpoint_keep_last: 3
+  sample_batch_size: 16
+  sample_nrow: 4
+  sample_use_ema: true
+  loss_spike_threshold: 2.0
+  grad_norm_spike_threshold: 1000.0
